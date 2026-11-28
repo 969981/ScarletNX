@@ -136,9 +136,9 @@ typedef struct {
        machine's emitters, and whether a region or the function's end is being assembled (its bytes are not it) */
     int glue_part, glue_depth, glue_off;
     size_t glue_at;
-    /* the region being assembled ends in a piece of the machine's (region_glue): the literals' island, which went
-       between the region and the piece where there was one, is the piece's to place, not the region's end's */
-    int glue_last;
+    /* the pieces of the machine's (region_glue) the region so far begins with: they wait for the block after them,
+       or for the next flush, and are assembled with it */
+    int pieces;
 } Unit;
 
 static void* grow(void* p, size_t* cap, size_t need, size_t each) {
@@ -281,7 +281,7 @@ enum {
     GLUE_ISLAND,
     GLUE_PARTS
 };
-/* a piece of the machine's as a region's last instruction (below): the checks and the frame go through it */
+/* a piece of the machine's as a region's last instruction (below): what the machine wrote between regions */
 static void region_glue(Unit* u, int op, long long imm, int disp, SnxU64 k0);
 static void glue_count(Unit* u) {
     u->g->x.seen.glue[u->glue_part] += u->b.n - u->glue_at;
@@ -297,7 +297,9 @@ static void glue_out(Unit* u) {
     glue_count(u);
     u->glue_part = GLUE_OTHER;
 }
-#define jmp(u, label)                 (glue_in((u), GLUE_JUMP), jmp((u), (label)), glue_out(u))
+#define jmp(u, label)                 region_glue((u), SGX_FN_JMP, 0, (label), 0)
+/* a label bound where the region's bytes end: the region's instruction too, so that one can go on past a label */
+#define bind(u, label)                region_glue((u), SGX_FN_BIND, 0, (label), 0)
 #define jcc(u, cc, label)             (glue_in((u), GLUE_JUMP), jcc((u), (cc), (label)), glue_out(u))
 #define pins_of(u, b, store, caller)  (glue_in((u), GLUE_PINS), pins_of((u), (b), (store), (caller)), glue_out(u))
 #define prologue(u)                   region_glue((u), SGX_FN_PROLOGUE, 0, 0, 0)
@@ -307,14 +309,14 @@ static void glue_out(Unit* u) {
 #define set_target(u, target)         (glue_in((u), GLUE_CALL), set_target((u), (target)), glue_out(u))
 #define call_sym(u, sym, tail)        (glue_in((u), GLUE_CALL), call_sym((u), (sym), (tail)), glue_out(u))
 #define check_return(u, next)         region_glue((u), SGX_FN_CHECK_RETURN, (long long)(next), 0, 0)
-#define poll_then(u, resume)          (glue_in((u), GLUE_CALL), poll_then((u), (resume)), glue_out(u))
-#define poll_jz(u, label)             (glue_in((u), GLUE_CALL), poll_jz((u), (label)), glue_out(u))
-#define poll_slow(u, resume)          (glue_in((u), GLUE_CALL), poll_slow((u), (resume)), glue_out(u))
+#define poll_then(u, resume)          region_glue((u), SGX_FN_POLL_THEN, (long long)(resume), 0, 0)
+#define poll_jz(u, label)             region_glue((u), SGX_FN_POLL_JZ, 0, (label), 0)
+#define poll_slow(u, resume)          region_glue((u), SGX_FN_POLL_SLOW, (long long)(resume), 0, 0)
 #define jtab_jump(u, k)               (glue_in((u), GLUE_DISPATCH), jtab_jump((u), (k)), glue_out(u))
 #define jtab_emit(u)                  (glue_in((u), GLUE_DISPATCH), jtab_emit(u), glue_out(u))
-#define mg_undef(u, address, word)    (glue_in((u), GLUE_TRAP), mg_undef((u), (address), (word)), glue_out(u))
-#define mg_svc(u, next, n, direct)    (glue_in((u), GLUE_TRAP), mg_svc((u), (next), (n), (direct)), glue_out(u))
-#define mg_brk(u, address, imm)       (glue_in((u), GLUE_TRAP), mg_brk((u), (address), (imm)), glue_out(u))
+#define mg_undef(u, address, word)    region_glue((u), SGX_FN_UNDEF, (long long)(address), 0, (SnxU64)(word))
+#define mg_svc(u, next, n, direct)    region_glue((u), SGX_FN_SVC, (long long)(next), (direct), (SnxU64)(n))
+#define mg_brk(u, address, imm)       region_glue((u), SGX_FN_BRK, (long long)(address), 0, (SnxU64)(imm))
 #define mg_entry(u, index, start)     region_glue((u), SGX_FN_ENTRY, (long long)(start), 0, (SnxU64)(index))
 #define mg_check(u, start, label)     region_glue((u), SGX_FN_CHECK, (long long)(start), (label), 0)
 #define mg_stale(u, index, given, s)  region_glue((u), SGX_FN_STALE, (long long)(s), (given), (SnxU64)(index))
@@ -325,7 +327,6 @@ static void glue_out(Unit* u) {
 #define mg_if_stale(u, index, label)  region_glue((u), SGX_FN_IF_STALE, (long long)(index), (label), 0)
 #define mg_if_x_not(u, r, value, l)   region_glue((u), SGX_FN_IF_X_NOT, (long long)(value), (l), (SnxU64)(r))
 #define mg_if_pc_not(u, value, label) region_glue((u), SGX_FN_IF_PC_NOT, (long long)(value), (label), 0)
-#define mg_target_pc(u)               (glue_in((u), GLUE_CALL), mg_target_pc(u), glue_out(u))
 
 static void pins(Unit* u, int store) { pins_of(u, &u->b, store, 0); }
 /* the region's own stores of the pins (UNDEF's flush, the spill and reload around a helper's call) are assembled
@@ -488,13 +489,13 @@ static void qc_pay(Unit* u) {
     u->g->qc_owed = 0;
 }
 
+static void forget(Unit* u);
 /* the region so far assembled, and the block's state forgotten: the next instruction starts a new one */
 static void flush(Unit* u) {
     SgCtx* g = u->g;
-    int k;
     qc_pay(u);
 #ifdef MG_HOST_FP_HELPER
-    for (k = 0; k < g->x.n && !u->host_fp; ++k)
+    for (int k = 0; k < g->x.n && !u->host_fp; ++k)
         u->host_fp = MG_HOST_FP_HELPER(g->x.ins[k].sym); /* only a call keeps a symbol */
 #endif
     glue_count(u);
@@ -503,8 +504,15 @@ static void flush(Unit* u) {
     u->glue_off = 0;
     u->glue_at = u->b.n;
 #ifdef MG_POOL_REACH
-    if (!u->glue_last && u->a.nrips && u->b.n - u->a.rips[0].at > MG_POOL_REACH) mg_pool_island(u);
+    if (u->a.nrips && u->b.n - u->a.rips[0].at > MG_POOL_REACH) mg_pool_island(u);
 #endif
+    u->pieces = 0;
+    forget(u);
+}
+/* the block's state forgotten: what the next instruction reads, it reads from the guest's state */
+static void forget(Unit* u) {
+    SgCtx* g = u->g;
+    int k;
     g->x.end_dead = 0;
     g->x.end_vdead = 0;
     for (k = 0; k < 32; ++k) g->gpr[k] = g->vd[k][0] = g->vd[k][1] = g->vx[k] = g->gk_known[k] = 0;
@@ -544,12 +552,26 @@ enum {
     SGX_FN_PROLOGUE,
     SGX_FN_LEAVE,
     SGX_FN_ENTRY,
-    SGX_FN_ENTRY_FP
+    SGX_FN_ENTRY_FP,
+    SGX_FN_POLL_THEN,
+    SGX_FN_POLL_JZ,
+    SGX_FN_POLL_SLOW,
+    SGX_FN_TAILDYN_PC,
+    SGX_FN_JMP,
+    SGX_FN_PINS,
+    SGX_FN_UNDEF,
+    SGX_FN_SVC,
+    SGX_FN_BRK,
+    SGX_FN_BIND
 };
 static inline void sgx_machine_op(SgXAsm* a, int at, const unsigned char* r) {
     Unit* u = (Unit*)a->machine;
     SgXIns* i = &a->x->ins[at];
+    /* a piece's emitter reads the pins as they were where the piece was made, not as the unit has them by now */
+    const SnxU64 dirty = u->cur_dirty, sel = u->pin_sel;
+    const SnxU32 vdirty = u->vcur_dirty, vsel = u->vpin_sel;
     (void)r;
+    if (i->mpins) u->cur_dirty = i->kv[1], u->pin_sel = i->psel, u->vcur_dirty = i->pvdirty, u->vpin_sel = i->pvsel;
     switch (i->op) {
     case SGX_FN_JCC: jcc(u, i->cc, i->disp); break;
 #ifdef MG_POLL_INLINE
@@ -558,9 +580,9 @@ static inline void sgx_machine_op(SgXAsm* a, int at, const unsigned char* r) {
            taken, to the header where no poll is pending, else to the poll's stub (imm) */
         int skip = new_label(u);
         jcc(u, i->cc ^ 1, skip);
-        poll_jz(u, i->disp);
-        jmp(u, (int)i->imm);
-        bind(u, skip);
+        (poll_jz)(u, i->disp); /* the emitters themselves: their names alone are a region's instruction, as below */
+        (jmp)(u, (int)i->imm);
+        (bind)(u, skip);
         break;
     }
 #endif
@@ -598,10 +620,32 @@ static inline void sgx_machine_op(SgXAsm* a, int at, const unsigned char* r) {
 #ifdef MG_ENTRY_STALE
     case SGX_FN_ENTRY_FP: (mg_entry_fp)(u); break;
 #endif
+    /* a backward branch's poll (resume imm; in line, the label disp, and its stub's slow way), and the tail call of
+       the target in CPU.pc, a bound stub's other way out */
+    case SGX_FN_POLL_THEN: (poll_then)(u, (SnxU64)i->imm); break;
+#ifdef MG_POLL_INLINE
+    case SGX_FN_POLL_JZ: (poll_jz)(u, i->disp); break;
+    case SGX_FN_POLL_SLOW: (poll_slow)(u, (SnxU64)i->imm); break;
+#endif
+#ifdef MG_BOUND
+    case SGX_FN_TAILDYN_PC:
+        mg_target_pc(u);
+        calldyn(u, 1);
+        break;
+#endif
+    case SGX_FN_JMP: (jmp)(u, i->disp); break;      /* to the label disp */
+    case SGX_FN_PINS: pins(u, i->disp); break;      /* the selected pins loaded, or (disp) stored */
+    /* the traps: an undefined word (k0) at the address imm, SVC k0 that returns to imm (disp: called directly), and
+       BRK k0 at imm */
+    case SGX_FN_UNDEF: (mg_undef)(u, (SnxU64)i->imm, (SnxU32)i->kv[0]); break;
+    case SGX_FN_SVC: (mg_svc)(u, (SnxU64)i->imm, (unsigned)i->kv[0], i->disp); break;
+    case SGX_FN_BRK: (mg_brk)(u, (SnxU64)i->imm, (unsigned)i->kv[0]); break;
+    case SGX_FN_BIND: (bind)(u, i->disp); break;    /* the label disp, here */
     case SGX_FN_CALLDYN: calldyn(u, 0); break;      /* the target in SGX_FN_TARGET (in[0]) */
     case SGX_FN_TAILDYN: calldyn(u, 1); break;
     default: sg_fail("a machine instruction of no kind", i->op, 0);
     }
+    u->cur_dirty = dirty, u->pin_sel = sel, u->vcur_dirty = vdirty, u->vpin_sel = vsel;
 }
 static void machine_target(Unit* u, int op, SgD target) {
     SgX* x = &u->g->x;
@@ -618,15 +662,22 @@ static void machine_target(Unit* u, int op, SgD target) {
    when called after them */
 static void region_glue(Unit* u, int op, long long imm, int disp, SnxU64 k0) {
     SgXIns* i;
-    qc_pay(u); /* FPSR.QC as the region leaves it, before the piece: flush would put it after the region's last */
+    /* a block's instructions before it are a region of their own, as they were (its FPSR.QC and, where the machine
+       has them, its literals' island before the piece); the pieces in a row wait together, a few hundred at most */
+    if (u->g->x.n > u->pieces || u->pieces >= 256) flush(u);
     i = sgx_append(&u->g->x, SGX_K_MACHINE);
     i->op = (unsigned char)op;
     i->imm = imm;
     i->disp = disp;
     i->kv[0] = k0;
-    u->glue_last = 1;
-    flush(u);
-    u->glue_last = 0;
+    if (op != SGX_FN_BIND && op != SGX_FN_JMP) {
+        /* the pins as they are here, which the emitter reads when the region is assembled: a label's binding and a
+           jump to one read none (pins_of alone reads them, and the machines' calls of the runtime) */
+        i->mpins = 1;
+        i->kv[1] = u->cur_dirty, i->psel = u->pin_sel, i->pvdirty = u->vcur_dirty, i->pvsel = u->vpin_sel;
+    }
+    ++u->pieces;
+    forget(u);
 }
 /* a call of the guest address target (tail: then return): call_target's code */
 static void region_call(Unit* u, SnxU64 target, int tail) { region_glue(u, SGX_FN_CALL, (long long)target, tail, 0); }
@@ -1873,7 +1924,8 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
     int terminal = 0;
     snx_a64_decode_word(word, u->codegen->features, &insn);
     /* a long block is several regions: the guest's registers are in the state at each one's end */
-    if (x->n > SGX_MAXI - SGX_MAXI / 4 || x->nv > SGX_MAXV - SGX_MAXV / 4 || x->nb > SGX_MAXB - SGX_MAXB / 4)
+    if (x->n - u->pieces > SGX_MAXI - SGX_MAXI / 4 || x->nv > SGX_MAXV - SGX_MAXV / 4 ||
+        x->nb > SGX_MAXB - SGX_MAXB / 4)
         flush_to(u, address);
     /* the branches leave the region, and MRS and MSR are FPSR's; before a compare, its flags kept for the branch */
     if (g->qc_owed && (insn.flow != SNX_A64_FLOW_PLAIN || insn.op == SNX_A64_OP_SYS || writes_nzcv(word))) qc_pay(u);
@@ -1928,7 +1980,8 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
             if (insn.op != SNX_A64_OP_LDXP) g->word |= 31u << 10;
             if (insn.op != SNX_A64_OP_STXR) g->word |= 31u << 16;
         }
-        if ((word >> 25 & 7) == 7 && (x->n > SGX_MAXI / 4 || x->nv > SGX_MAXV / 4 || x->nb > SGX_MAXB / 4)) {
+        if ((word >> 25 & 7) == 7 &&
+            (x->n - u->pieces > SGX_MAXI / 4 || x->nv > SGX_MAXV / 4 || x->nb > SGX_MAXB / 4)) {
             /* an Advanced SIMD instruction by its elements may take most of a region: it begins one */
             flush_to(u, address);
             g->start = x->n;
@@ -2088,10 +2141,9 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
                 region_call(u, bound, 1);
                 bind(u, other);
             }
-            if (!u->dispatch) {
-                mg_target_pc(u);
-                calldyn(u, 1);
-            } else
+            if (!u->dispatch)
+                region_glue(u, SGX_FN_TAILDYN_PC, 0, 0, 0);
+            else
 #endif
                 jmp(u, u->d_label);
         } else {
@@ -2755,7 +2807,7 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
     char sym[40];
     u->f = f;
     u->glue_part = GLUE_OTHER, u->glue_depth = 0, u->glue_off = 0, u->glue_at = u->b.n;
-    u->glue_last = 0; /* a function left in the middle of a region's assembly had it set */
+    u->pieces = 0; /* a function left in the middle had some waiting */
     u->index = index;
     u->at = f->count;
     u->nframe = 0;
@@ -2814,6 +2866,7 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
     if (mg_direct(u)) {
         other = new_label(u);
         mg_check(u, f->start, other);
+        flush(u); /* the check's bytes, for where the entry past it is */
         u->syms[sym0].entry = u->b.n - u->syms[sym0].at;
     }
     pin_sel = u->pin_sel, vpin_sel = u->vpin_sel;
@@ -2894,7 +2947,7 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
         u->cur_dirty = ~(SnxU64)0, u->vcur_dirty = ~0u; /* the dispatch block's: a BR's way in too */
         if (pin_rest || vpin_rest) {
             u->pin_sel = pin_rest, u->vpin_sel = vpin_rest;
-            pins(u, 0);
+            region_glue(u, SGX_FN_PINS, 0, 0, 0);
             u->pin_sel = ~(SnxU64)0, u->vpin_sel = ~0u;
         }
         region_glue(u, SGX_FN_DISPATCH, lab0, 0, 0);
@@ -2918,6 +2971,7 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
 #ifdef MG_JTAB
     region_glue(u, SGX_FN_JTABS, 0, 0, 0);
 #endif
+    flush(u); /* the pieces still waiting */
     /* the cold paths (the FP helpers' calls), then the constant pool */
     glue_count(u);
     u->glue_off = 1;
@@ -3366,6 +3420,7 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
 
 /* the machine's emitters are defined after this file, by their own names */
 #undef jmp
+#undef bind
 #undef jcc
 #undef pins_of
 #undef prologue
@@ -3393,4 +3448,3 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
 #undef mg_if_stale
 #undef mg_if_x_not
 #undef mg_if_pc_not
-#undef mg_target_pc
