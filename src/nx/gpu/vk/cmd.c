@@ -56,6 +56,13 @@ typedef struct {
     u32 cur;  /* the chunk it hands out of: its index in g_cmd.chunk, plus one; 0 for none */
     u32 n;    /* chunks it took in this use of the frame */
     u64 used; /* bytes of cur handed out */
+    /* cur's buffer, memory, mapping, size and where its memory is, copied when it was taken: a split run's thread
+       hands out of its ring with no lock (stage_alloc), and g_cmd.chunk moves when it grows */
+    VkBuffer buf;
+    DevMem mem;
+    u8* ptr;
+    u64 size;
+    u32 in;
 } Ring;
 
 #define SPARE_SETS 32
@@ -70,7 +77,8 @@ typedef struct {
     u64 last;             /* the timeline value of the frame's last submission, 0 when it has none */
     u64 hold;             /* the next frame's submission that reads buffers in this one's rings (vk_frame_hold), or 0 */
     int recording, fresh; /* fresh: just ended up current, not yet reset for its new use */
-    Ring ring[FRAME_RINGS]; /* by XRING_ index */
+    /* by draw slot (vk_render_slot: the two threads of a split run hand out of their own) and XRING_ index */
+    Ring ring[VK_RC_SLOTS][FRAME_RINGS];
     u64 filled;             /* bytes of the chunks its rings filled in this use, and of its big buffers */
     /* destroyed once this frame's work is done */
     Dead* dead;
@@ -134,6 +142,9 @@ static struct {
     u32 cap_gen;
     u64 submits[VK_SUB_N]; /* submissions since the start, by why (statistics, tests) */
     u32 stage_told; /* the staging ring's memory type is in the log */
+    /* bus transfers crossing host/mapped memory over 600 presents by size bucket: [0] uploads, [1] readbacks; by
+       draw slot, as g_xfer, for a split run's worker takes from its own rings */
+    u64 bus_n[VK_RC_SLOTS][2][VK_BUS_BUCKETS], bus_bytes[VK_RC_SLOTS][2][VK_BUS_BUCKETS];
 } g_cmd;
 
 static Frame g_fr[VK_FRAMES];
@@ -141,7 +152,9 @@ static u64 g_dead_bytes; /* every frame's dead_bytes */
 static u64 g_dead_moved; /* every frame's dead_moved */
 static u32 g_cur;
 static u32 g_cb_begun = 1; /* command buffers begun, so a command buffer's state is told from an earlier one's */
-static u64 g_frame_id;
+/* the frames begun: written by the thread that advances the frame (vk_lock), read with no lock by a split run's worker
+   (vk_frame_id, table.c's slots) */
+static _Atomic u64 g_frame_id;
 static VkSemaphore g_gsem; /* graphics timeline: submission n signals n */
 static _Atomic u64 g_gval; /* the last submission */
 static u64 g_landed;       /* submissions whose storage results vk_buf_frame_done has landed */
@@ -362,6 +375,8 @@ void vk_wait_semaphore(VkSemaphore sem, u64 value) {
                game */
             if (r == VK_ERROR_DEVICE_LOST) {
                 vk_ck_report();
+                if (vk_lock_held() && !vk_share_on())
+                    vk_surf_census_log("the GPU was lost"); /* what the memory held, for the report */
                 fatal("vulkan: the GPU device was lost (driver reset or crash)");
             }
             return;
@@ -370,6 +385,7 @@ void vk_wait_semaphore(VkSemaphore sem, u64 value) {
         VkResult rn = vkGetSemaphoreCounterValue(g_vk.dev, sem, &now);
         if (rn == VK_ERROR_DEVICE_LOST) { /* the wait's own way: taken as done, the caller lands what never ran */
             VK_OK(rn);
+            if (vk_lock_held() && !vk_share_on()) vk_surf_census_log("the GPU was lost");
             vk_lost_stop("vulkan: the GPU device was lost (driver reset or crash)");
         }
         if (!VK_OK(rn)) return;
@@ -624,7 +640,29 @@ static void cbs_add(VkCommandPool pool, VkCommandBuffer** cbs, u32* count, u32 n
     *count += n;
 }
 u64 g_vk_cb_grows_waited;
+static VkCommandBuffer cmd_locked(void);
+/* A split run's worker (draw_batches=2) records against the command buffers begun at the split, whatever the
+   renderer thread submits meanwhile: its list's splice names the ring's current ones in their place
+   (vk_rec_list_names). Only the renderer thread changes the frame's command buffers until the join */
+static struct {
+    VkCommandBuffer cb, up;
+} g_split_cbs;
+void vk_cmd_split(VkCommandBuffer cb, VkCommandBuffer up) {
+    g_split_cbs.cb = cb;
+    g_split_cbs.up = up;
+}
+static int split_worker(void) { return g_split_cbs.cb && vk_render_slot() == 1; }
 VkCommandBuffer vk_cmd(void) {
+    if (split_worker()) return g_split_cbs.cb;
+    /* the renderer thread of a split run: the only one that changes the frame's command buffers until the join */
+    const Frame* f = &g_fr[g_cur];
+    if (vk_share_on() && f->recording) return f->cbs[f->icb];
+    vk_share_lock();
+    VkCommandBuffer cb = cmd_locked();
+    vk_share_unlock();
+    return cb;
+}
+static VkCommandBuffer cmd_locked(void) {
     Frame* f = &g_fr[g_cur];
     g_cmd_uses++;
     if (!f->recording) {
@@ -655,7 +693,7 @@ VkCommandBuffer vk_cmd(void) {
 }
 
 /* What the rings handed out, by ring and by where its memory is (above), for vk_buffer_stats */
-static u64 g_xfer[XRING_N][XFER_N];
+static u64 g_xfer[VK_RC_SLOTS][XRING_N][XFER_N]; /* by draw slot, as its rings */
 static u32 xfer_where(const DevMemInfo* info) {
     const VkPhysicalDeviceMemoryProperties* mp;
     VkMemoryPropertyFlags f;
@@ -673,19 +711,45 @@ static struct {
     int line;
     u64 n, bytes;
 } g_device_sites[DEVICE_SITES];
+static void bus_note(u32 slot, u32 ring, u32 where, u64 size) {
+    if (where == XFER_DEVICE) return;
+    const u32 dir = ring == XRING_BACK || ring == XRING_READBACK ? 1u : 0u;
+    const u32 b = vk_bus_bucket(size);
+    g_cmd.bus_n[slot][dir][b]++;
+    g_cmd.bus_bytes[slot][dir][b] += size;
+}
 void vk_stage_report(void) {
     static const char* const ring[XRING_N] = {"staging", "output", "back", "device", "readback", "stream"};
     char line[512];
     int at = 0;
-    for (u32 r = 0; r < XRING_N; r++)
-        at = snx_appendf(
-            line, sizeof line, at, " %s %llu/%llu/%llu", ring[r], (unsigned long long)(g_xfer[r][XFER_HOST] >> 20),
-            (unsigned long long)(g_xfer[r][XFER_MAPPED] >> 20), (unsigned long long)(g_xfer[r][XFER_DEVICE] >> 20));
+    for (u32 r = 0; r < XRING_N; r++) {
+        u64 x[XFER_N] = {0};
+        for (u32 slot = 0; slot < VK_RC_SLOTS; slot++)
+            for (u32 w = 0; w < XFER_N; w++) x[w] += g_xfer[slot][r][w];
+        at = snx_appendf(line, sizeof line, at, " %s %llu/%llu/%llu", ring[r], (unsigned long long)(x[XFER_HOST] >> 20),
+                         (unsigned long long)(x[XFER_MAPPED] >> 20), (unsigned long long)(x[XFER_DEVICE] >> 20));
+    }
     LOG("vulkan: ring MB over 600 presents (in host/mapped device/device memory):%s; the rings hold %llu MiB, %llu "
         "buffers made for them in all, %llu of the device ring's in system memory for want of the device's\n",
         line, (unsigned long long)(vk_ring_bytes() >> 20), (unsigned long long)g_cmd.made,
         (unsigned long long)g_cmd.spilled);
     memset(g_xfer, 0, sizeof g_xfer);
+    u64 bus_n[2][VK_BUS_BUCKETS] = {0};
+    double bus_mb[2][VK_BUS_BUCKETS] = {0};
+    for (u32 slot = 0; slot < VK_RC_SLOTS; slot++)
+        for (u32 d = 0; d < 2; d++)
+            for (u32 k = 0; k < VK_BUS_BUCKETS; k++) {
+                bus_n[d][k] += g_cmd.bus_n[slot][d][k];
+                bus_mb[d][k] += (double)g_cmd.bus_bytes[slot][d][k] / 1048576.0;
+            }
+    LOG("vulkan: bus transfers over 600 presents by size (<64K / <1M / <16M / >=16M): uploads %llu/%llu/%llu/%llu "
+        "(%.1f/%.1f/%.1f/%.1f MB), readbacks %llu/%llu/%llu/%llu (%.1f/%.1f/%.1f/%.1f MB)\n",
+        (unsigned long long)bus_n[0][0], (unsigned long long)bus_n[0][1], (unsigned long long)bus_n[0][2],
+        (unsigned long long)bus_n[0][3], bus_mb[0][0], bus_mb[0][1], bus_mb[0][2], bus_mb[0][3],
+        (unsigned long long)bus_n[1][0], (unsigned long long)bus_n[1][1], (unsigned long long)bus_n[1][2],
+        (unsigned long long)bus_n[1][3], bus_mb[1][0], bus_mb[1][1], bus_mb[1][2], bus_mb[1][3]);
+    memset(g_cmd.bus_n, 0, sizeof g_cmd.bus_n);
+    memset(g_cmd.bus_bytes, 0, sizeof g_cmd.bus_bytes);
     for (u32 i = 0; i < DEVICE_SITES && g_device_sites[i].file; i++) {
         const char* f = strrchr(g_device_sites[i].file, '/');
         if (g_device_sites[i].n)
@@ -900,7 +964,7 @@ static void stream_trim(void) {
     for (u32 i = 0; i < g_cmd.nchunk; i++) {
         Chunk* c = &g_cmd.chunk[i];
         if (!c->buf || c->ring != XRING_STREAM || i + 1 == g_cmd.stream_cur) continue;
-        if (g_frame_id - c->freed < (c->big ? STREAM_BIG_IDLE : STREAM_IDLE)) continue;
+        if (atomic_load_explicit(&g_frame_id, memory_order_relaxed) - c->freed < (c->big ? STREAM_BIG_IDLE : STREAM_IDLE)) continue;
         if (!asked) {
             done = stream_done();
             asked = 1;
@@ -931,10 +995,11 @@ u8* vk_stream_upload(u64 size, u64 align, VkBuffer* buf, u64* off) {
     }
     Chunk* c = &g_cmd.chunk[at_chunk - 1];
     c->sub = vk_submit_number() + 1;
-    c->freed = g_frame_id; /* when it was last used: stream_trim */
+    c->freed = atomic_load_explicit(&g_frame_id, memory_order_relaxed); /* when it was last used: stream_trim */
     chunk_written(c);
     if (at + size > c->handed) c->handed = at + size;
-    g_xfer[XRING_STREAM][c->in] += size;
+    g_xfer[vk_render_slot()][XRING_STREAM][c->in] += size;
+    bus_note(vk_render_slot(), XRING_STREAM, c->in, size);
     g_cmd.stream_since += c->big ? c->size : size;
     *buf = c->buf;
     *off = at;
@@ -978,6 +1043,14 @@ static void pool_recycle(Frame* f) {
     u64 size = chunk_size();
     DevMemBudget budget[VK_MAX_MEMORY_HEAPS];
     vk_devmem_budgets(budget);
+    /* what each ring handed out of its last chunk, which ring_fast counts in the ring alone: the pool hands out the
+       chunk written most first (pool_before), not one that a frame barely began */
+    for (u32 rs = 0; rs < VK_RC_SLOTS; rs++)
+        for (u32 r = 0; r < FRAME_RINGS; r++) {
+            const Ring* ring = &f->ring[rs][r];
+            if (ring->cur && ring->used > g_cmd.chunk[ring->cur - 1].handed)
+                g_cmd.chunk[ring->cur - 1].handed = ring->used;
+        }
     for (u32 r = 0; r < FRAME_RINGS; r++)
         for (u32 big = 0; big < 2; big++) {
             keep[r][big] = !big;
@@ -996,7 +1069,7 @@ static void pool_recycle(Frame* f) {
         if ((!c->big && c->size != size) || (c->bar && !bar_room(budget, 0, 0)) || c->spilled)
             chunk_destroy(c);
         else {
-            if (c->slot) c->freed = g_frame_id;
+            if (c->slot) c->freed = atomic_load_explicit(&g_frame_id, memory_order_relaxed);
             c->slot = 0;
             pooled[c->ring][c->big]++;
         }
@@ -1021,49 +1094,85 @@ static void pool_recycle(Frame* f) {
 /* size bytes of the frame's ring at *off of *buf, the chunk's memory in *mem: the chunk, NULL when none could be had.
    A request no bigger than a chunk is handed out of the ring's chunk, or of the next one when that is full (a big
    buffer chunk_take lent it, counted as a big one); a bigger one gets a big buffer of its own */
-static const Chunk* ring_take(Frame* f, u32 ring, u64 size, u64 align, VkBuffer* buf, u64* off, DevMem* mem) {
-    Ring* r = &f->ring[ring];
-    u32 slot = (u32)(f - g_fr) + 1;
-    Chunk* c;
-    u64 at;
+/* the frame's chunks the rings of a kind hold, in all the draw slots (the window's share, BAR_RING_MAX) */
+static u32 ring_chunks(const Frame* f, u32 ring) {
+    u32 n = 0;
+    for (u32 slot = 0; slot < VK_RC_SLOTS; slot++) n += f->ring[slot][ring].n;
+    return n;
+}
+/* size bytes out of the chunk this draw slot's ring holds, with nothing shared touched: NULL when it has none or no
+   room (ring_alloc, under the lock where a run is split) */
+/* 1 with *ptr where the CPU maps the bytes (NULL in device memory the CPU doesn't map: the device ring's), 0 when the
+   ring's chunk can't hold them. Not the pointer alone: a device ring's first bytes of a chunk are at NULL + 0, and read
+   as a failure each took a new chunk and failed the request (rings of 10 GB, and draws without their buffers) */
+static int ring_fast(Frame* f, u32 ring, u64 size, u64 align, VkBuffer* buf, u64* off, DevMem* mem, u8** ptr) {
+    const u32 slot = vk_render_slot();
+    Ring* r = &f->ring[slot][ring];
     if (align < 16) align = 16;
-    if (size > g_vk.alloc_cap) return NULL; /* no allocation is bigger (memory.c) */
+    const u64 at = (r->used + align - 1) & ~(align - 1);
+    if (!r->cur || size > r->size || at + size > r->size) return 0;
+    r->used = at + size;
+    g_xfer[slot][ring][r->in] += size;
+    bus_note(slot, ring, r->in, size);
+    *buf = r->buf;
+    *off = at;
+    if (mem) *mem = r->mem;
+    *ptr = r->ptr ? r->ptr + at : NULL;
+    return 1;
+}
+/* size bytes of the frame's ring at *off of *buf, the chunk's memory in *mem: the pointer, NULL when none could be
+   had. A request no bigger than a chunk is handed out of the ring's chunk, or of the next one when that is full (a big
+   buffer chunk_take lent it, counted as a big one); a bigger one gets a big buffer of its own. Each draw slot has its
+   ring (vk_render_slot) */
+/* ring_take, with the pointer: for the rings the CPU maps */
+static int ring_take(Frame* f, u32 ring, u64 size, u64 align, VkBuffer* buf, u64* off, DevMem* mem, u8** ptr);
+static u8* ring_alloc(Frame* f, u32 ring, u64 size, u64 align, VkBuffer* buf, u64* off, DevMem* mem) {
+    u8* p = NULL;
+    return ring_take(f, ring, size, align, buf, off, mem, &p) ? p : NULL;
+}
+/* size bytes of the frame's ring: 1 with *ptr (NULL where the CPU doesn't map the ring), 0 when none could be had */
+static int ring_take(Frame* f, u32 ring, u64 size, u64 align, VkBuffer* buf, u64* off, DevMem* mem, u8** ptr) {
+    if (size <= chunk_size() && ring_fast(f, ring, size, align, buf, off, mem, ptr)) return 1;
+    const u32 slot = (u32)(f - g_fr) + 1, rs = vk_render_slot();
+    Ring* r = &f->ring[rs][ring];
+    Chunk* c;
+    if (align < 16) align = 16;
+    if (size > g_vk.alloc_cap) return 0; /* no allocation is bigger (memory.c) */
     if (size > chunk_size()) {              /* in host memory, past the window's share (BAR_RING_MAX) */
         u32 big = chunk_take(ring, big_size(size), 1, 0, slot);
-        if (!big) return NULL;
+        if (!big) return 0;
         g_cmd.took[g_cmd.itook][ring][1]++;
         c = &g_cmd.chunk[big - 1];
         chunk_written(c);
         f->filled += c->size;
-        at = 0;
-    } else {
-        at = (r->used + align - 1) & ~(align - 1);
-        if (!r->cur || at + size > g_cmd.chunk[r->cur - 1].size) {
-            if (r->cur) { /* full: what was written to it is flushed with the next submit */
-                chunk_written(&g_cmd.chunk[r->cur - 1]);
-                f->filled += g_cmd.chunk[r->cur - 1].size;
-            }
-            r->used = 0;
-            r->cur = chunk_take(ring, chunk_size(), 0,
-                                ring == XRING_OUTPUT && (r->n + 1) * chunk_size() <= BAR_RING_MAX, slot);
-            if (!r->cur) return NULL;
-            r->n++;
-            g_cmd.took[g_cmd.itook][ring][g_cmd.chunk[r->cur - 1].big]++; /* a big buffer lent counts as one */
-            at = 0;
-        }
-        c = &g_cmd.chunk[r->cur - 1];
-        r->used = at + size;
+        if (size > c->handed) c->handed = size;
+        g_xfer[rs][ring][c->in] += size;
+        bus_note(rs, ring, c->in, size);
+        *buf = c->buf;
+        *off = 0;
+        if (mem) *mem = c->mem;
+        *ptr = c->ptr;
+        return 1;
     }
-    if (at + size > c->handed) c->handed = at + size;
-    g_xfer[ring][c->in] += size;
-    *buf = c->buf;
-    *off = at;
-    if (mem) *mem = c->mem;
-    return c;
-}
-static u8* ring_alloc(Frame* f, u32 ring, u64 size, u64 align, VkBuffer* buf, u64* off, DevMem* mem) {
-    const Chunk* c = ring_take(f, ring, size, align, buf, off, mem);
-    return c ? c->ptr + *off : NULL;
+    if (r->cur) { /* full: what was written to it is flushed with the next submit */
+        Chunk* old = &g_cmd.chunk[r->cur - 1];
+        if (r->used > old->handed) old->handed = r->used;
+        chunk_written(old);
+        f->filled += old->size;
+    }
+    r->used = 0;
+    r->cur = chunk_take(ring, chunk_size(), 0, ring == XRING_OUTPUT && (ring_chunks(f, ring) + 1) * chunk_size() <= BAR_RING_MAX,
+                        slot);
+    if (!r->cur) return 0;
+    r->n++;
+    c = &g_cmd.chunk[r->cur - 1];
+    g_cmd.took[g_cmd.itook][ring][c->big]++; /* a big buffer lent counts as one */
+    r->buf = c->buf;
+    r->mem = c->mem;
+    r->ptr = c->ptr;
+    r->size = c->size;
+    r->in = c->in;
+    return ring_fast(f, ring, size, align, buf, off, mem, ptr);
 }
 
 static u8* stage_alloc(u64 size, u64 align, VkBuffer* buf, u64* off, DevMem* mem, int output)
@@ -1072,7 +1181,14 @@ static u8* stage_alloc(u64 size, u64 align, VkBuffer* buf, u64* off, DevMem* mem
 
 	vk_cmd(); /* completion of the slot's previous use precedes any reuse */
 	f = &g_fr[g_cur];
-	return ring_alloc(f, output ? XRING_OUTPUT : XRING_STAGE, size, align, buf, off, mem);
+	const u32 ring = output ? XRING_OUTPUT : XRING_STAGE;
+	/* a split run's thread: its own ring's chunk with no lock, the pool's under the share lock */
+	u8* p = NULL;
+	if (size <= chunk_size() && ring_fast(f, ring, size, align, buf, off, mem, &p)) return p;
+	vk_share_lock();
+	p = ring_alloc(f, ring, size, align, buf, off, mem);
+	vk_share_unlock();
+	return p;
 }
 u8* vk_stage_output(u64 size, u64 align, VkBuffer* buf, u64* off, DevMem* mem)
 {
@@ -1081,6 +1197,7 @@ u8* vk_stage_output(u64 size, u64 align, VkBuffer* buf, u64* off, DevMem* mem)
 
 u8* vk_stage(u64 size, u64 align, VkBuffer* buf, u64* off)
 {
+    vk_shared_note(10);
 	return stage_alloc(size, align, buf, off, NULL, 1);
 }
 
@@ -1089,6 +1206,7 @@ u8* vk_stage(u64 size, u64 align, VkBuffer* buf, u64* off)
  * snapshots in host memory; stable buffers get their own device-local copies. */
 u8* vk_stage_upload(u64 size, u64 align, VkBuffer* buf, u64* off)
 {
+    vk_shared_note(11);
 	return stage_alloc(size, align, buf, off, NULL, 0);
 }
 
@@ -1136,14 +1254,16 @@ int vk_stage_device_at(const char* file, int line, u64 size, u64 align, VkBuffer
             break;
         }
     }
-    return ring_take(&g_fr[g_cur], XRING_DEVICE, size, align, buf, off, NULL) != NULL;
+    u8* ptr = NULL; /* device memory the CPU doesn't map: the take's success, not its pointer */
+    return ring_take(&g_fr[g_cur], XRING_DEVICE, size, align, buf, off, NULL, &ptr);
 }
 
 /* the host writes to the chunks the staging and output rings hand out of, and to those they filled and the frame's
    big buffers since the last submit, made visible to the GPU */
 static void rings_flush_host(const Frame* f) {
-    for (u32 r = XRING_STAGE; r <= XRING_OUTPUT; r++)
-        if (f->ring[r].cur) vk_devmem_flush(g_cmd.chunk[f->ring[r].cur - 1].mem, 0, VK_WHOLE_SIZE);
+    for (u32 slot = 0; slot < VK_RC_SLOTS; slot++)
+        for (u32 r = XRING_STAGE; r <= XRING_OUTPUT; r++)
+            if (f->ring[slot][r].cur) vk_devmem_flush(f->ring[slot][r].mem, 0, VK_WHOLE_SIZE);
     for (u32 i = 0; g_cmd.unflushed && i < g_cmd.nchunk; i++)
         if (g_cmd.chunk[i].flush) {
             vk_devmem_flush(g_cmd.chunk[i].mem, 0, VK_WHOLE_SIZE);
@@ -1184,11 +1304,12 @@ static void mem_barrier(VkCommandBuffer cb, VkPipelineStageFlags2 src_stage, VkA
 u64 g_vk_cs_waits, g_vk_astc_waits;
 /* the one name of each reason for a submission, shared with gpuprof.c's log (vk.h) */
 const char* const g_vk_sub_name[VK_SUB_N] = {"other", "present", "finish", "1 ms",
-                                             "readback", "frame end", "split", "background"};
+                                             "readback", "frame end", "split", "background", "GPU idle"};
 /* the frame's commands submitted, waiting for xw and signaling xs besides the graphics timeline (one each at most), for
    why (VK_SUB_*: the statistics) */
 static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo* xs, int land, int why) {
     SNX_ZONE(z_submit, "vk submit");
+    vk_rec_list_serial(); /* a split run's worker: before it reads the frame's command buffers */
     /* the ASTC uploads recorded for the compute queue first: this submission waits for them (below), as its draws
        sample their textures and its frame's staging and descriptor sets hold what they read */
     vk_astc_stream_submit();
@@ -1293,6 +1414,7 @@ void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore s
    buffer to end. A pool is used by one thread at a time: its commands go through the recording thread's ring like the
    frame's, and it is made from the frame's pool with the ring drained, as vk_cmd makes its command buffers */
 VkCommandBuffer vk_cmd_upload(int gpu) {
+    if (split_worker()) return g_split_cbs.up; /* begun at the split, with its barrier */
     Frame* f = &g_fr[g_cur];
     vk_cmd(); /* the frame's command buffer recording too: every submit then takes this one with it */
     if (!f->up) {
@@ -1414,6 +1536,7 @@ static void wait_letting_go(u64 at, int kind, int let_go) {
 void vk_wait_submit_letting_go(u64 value) { wait_letting_go(value, VK_WAIT_SUBMIT, 1); }
 /* with let_go, what it lands is what it waited for: other threads submit meanwhile */
 static void finish(const char* file, int line, int let_go) {
+    vk_rec_list_serial(); /* a split run's worker: before it waits and lands what the GPU wrote */
     u64 t0 = plat_ns();
     SNX_ZONE(z_finish, "vk finish");
     submit_why(VK_NULL_HANDLE, 0, VK_NULL_HANDLE, VK_SUB_FINISH);
@@ -1479,7 +1602,7 @@ void vk_frame_next(void) {
     g_cur = (g_cur + 1) % VK_FRAMES;
     g_fr[g_cur].fresh = 1;
     g_work_rings = 0; /* the next frame's rings count from 0 (frame_rings) */
-    g_frame_id++;
+    atomic_store_explicit(&g_frame_id, atomic_load_explicit(&g_frame_id, memory_order_relaxed) + 1, memory_order_relaxed);
     const Frame* f = &g_fr[g_cur];
     atomic_store_explicit(&g_recycle_at, f->last > f->hold ? f->last : f->hold, memory_order_release);
 }
@@ -1509,7 +1632,8 @@ void vk_frame_next(void) {
    big buffers */
 static u64 frame_rings(const Frame* f) {
     u64 n = f->filled;
-    for (u32 r = 0; r < FRAME_RINGS; r++) n += f->ring[r].used;
+    for (u32 slot = 0; slot < VK_RC_SLOTS; slot++)
+        for (u32 r = 0; r < FRAME_RINGS; r++) n += f->ring[slot][r].used;
     return n;
 }
 /* the bytes a frame writes to its rings before it ends, as it has written rings already: VK_FRAME_RING_CAPS
@@ -1532,6 +1656,19 @@ static u64 frame_ring_cap(u64 rings) {
     g_cmd.cap_gen = gen;
     return g_cmd.cap;
 }
+/* Whether the GPU is about to run out of work, at most one submission of it still running, while a quarter of
+   vk_submit_every's work waits to be submitted: the work goes then, not at the count. One game's GPU sat idle about
+   1.4 ms a frame while recorded work waited for the count. A count of 128 made it 70 fps against 66 at 512, with 31
+   submissions a present against 19; this gave 70.2 fps with 27. Waiting until the GPU had done every submission gave
+   68: the work came after the GPU had gone idle. Asked from that quarter on, every 32 of the work, as each ask reads
+   the timeline from the driver (a kernel call on Linux). A GPU that has more work queued gets no more submissions than
+   the count gives it, as on a Steam Deck each costs about 150 us in the kernel */
+static int gpu_starved(void) {
+    const u32 every = (u32)g_settings.submit_every, quarter = every / 4;
+    if (!every || !g_gsem || g_work < quarter || (g_work - quarter) % 32) return 0;
+    u64 done = 0;
+    return gsem_done(&done) && done + 1 >= atomic_load_explicit(&g_gval, memory_order_relaxed);
+}
 static void frame_check(void) {
     const Frame* f = &g_fr[g_cur];
     /* a fresh frame has recorded nothing, and its counts are still its last use's until frame_recycle: ending it
@@ -1545,7 +1682,7 @@ static void frame_check(void) {
         LOG_LIMIT(
             4,
             "vulkan: frame %llu ends before a present: %llu MiB written to its rings, which end a frame at %llu MiB\n",
-            (unsigned long long)g_frame_id, (unsigned long long)(rings >> 20), (unsigned long long)(cap >> 20));
+            (unsigned long long)atomic_load_explicit(&g_frame_id, memory_order_relaxed), (unsigned long long)(rings >> 20), (unsigned long long)(cap >> 20));
         vk_frame_next();
     } else if (f->icb >= 128 || f->ipool >= 32 || vk_rec_frame_sets(g_cur) >= 32 * 1024 || !vk_descriptors_room(g_cur))
         vk_frame_next();
@@ -1561,6 +1698,8 @@ static void frame_check(void) {
     else if (f->recording && ((g_settings.submit_every && g_work >= (u32)g_settings.submit_every) ||
                               rings + g_cmd.stream_since >= g_work_rings + chunk_size()))
         submit(NULL, NULL, 1, VK_SUB_PERIODIC);
+    else if (f->recording && gpu_starved())
+        submit(NULL, NULL, 1, VK_SUB_IDLE);
 }
 void vk_frame_check(void) {
     u64 ended = vk_submit_number(); /* the earlier draws' and dispatches' last, before any submit here */
@@ -1592,15 +1731,19 @@ void vk_submit_progress_raw(u64* submitted, u64* done) {
     *done = 0;
     if (g_gsem) vkGetSemaphoreCounterValue(g_vk.dev, g_gsem, done);
 }
-void vk_wait_submit(u64 value) { timeline_wait(value, VK_WAIT_SUBMIT); }
+void vk_wait_submit(u64 value) {
+    vk_rec_list_serial(); /* a split run's worker: what the wait lands is the renderer thread's state too */
+    timeline_wait(value, VK_WAIT_SUBMIT);
+}
 void vk_land_through(u64 value) {
+    vk_rec_list_serial();
     land_through(value < atomic_load_explicit(&g_gval, memory_order_relaxed)
                      ? value
                      : atomic_load_explicit(&g_gval, memory_order_relaxed));
 }
-u64 vk_frame_id(void) { return g_frame_id; }
+u64 vk_frame_id(void) { return atomic_load_explicit(&g_frame_id, memory_order_relaxed); }
 void vk_frame_hold(u64 frame_id) {
-    if (frame_id + 1 != g_frame_id) return; /* this frame's own rings, or an older frame's, landed when reused */
+    if (frame_id + 1 != atomic_load_explicit(&g_frame_id, memory_order_relaxed)) return; /* this frame's own rings, or an older frame's, landed when reused */
     g_fr[(g_cur + VK_FRAMES - 1) % VK_FRAMES].hold = vk_submit_number();
 }
 u32 vk_frame_slot(void) { return g_cur; }
@@ -1813,7 +1956,8 @@ u8* vk_readback_buffer(u64 size, VkBuffer* buf) {
         g_rb_cap = cap;
         g_rb_in = xfer_where(&info);
     }
-    g_xfer[XRING_READBACK][g_rb_in] += size;
+    g_xfer[vk_render_slot()][XRING_READBACK][g_rb_in] += size;
+    bus_note(vk_render_slot(), XRING_READBACK, g_rb_in, size);
     *buf = g_rb;
     return g_rb_ptr;
 }

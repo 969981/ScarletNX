@@ -65,6 +65,11 @@ static u32 g_last_transform;
    race there was after vk_unlock below, before the write, too */
 static int before_write_needed(u64 gva, u64 size) {
     if (!size || vk_uma()) return 1;
+    /* a thread holding vk_lock reads the tables as they are, as vkr_mem_pending does: every change holds vk_lock too.
+       The release thread writes each report under vk_lock, about 1,300 a frame in one game, and took the tables' lock
+       for each: when a game thread held it for a read, the release thread waited with vk_lock held, and the renderer
+       thread waited behind it, about 0.9 ms a frame */
+    if (vk_lock_held()) return pend_hit(&g_pend_any, gva, size) || vk_rt_pages_hit(gva, size);
     pend_lock();
     int hit = pend_hit(&g_pend_any, gva, size) || vk_rt_pages_hit(gva, size);
     pend_unlock();
@@ -282,8 +287,11 @@ static void vkr_clear(const DsState* ds, const DrawClear* c, const DrawOwner* o)
 }
 static void vkr_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     vk_lock();
+    g_draw_marks[DM_LOCKED] = DRAW_MARK();
     vk_render_draw(ds, dc, o);
+    g_draw_marks[DM_UNLOCKING] = DRAW_MARK();
     vk_unlock();
+    g_draw_marks[DM_UNLOCKED] = DRAW_MARK();
 }
 static u32 vkr_host_program(int stage, const u32* spirv, size_t words, const ShaderInfo* si) {
     vk_lock();
@@ -866,7 +874,7 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                 was_reads = g_vk_cs_cpu_reads;
             }
 #endif
-            SNX_PLOT("draws", (double)(g_vk_drawn - was_drawn));
+            SNX_PLOT("draws", (double)(vk_drawn() - was_drawn));
             SNX_PLOT("shaders", (double)(is[4] - was[4]));
             SNX_PLOT("pipelines", (double)(is[0] - was[0]));
             SNX_PLOT("pipeline cache hits", (double)(is[1] - was[1]));
@@ -885,7 +893,7 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
             for (u32 k = 0; k < VK_WAIT_N; k++)
                 SNX_PLOT(wait_plot_name(k), (double)(is[12 + k] - was[12 + k]) / 1e6);
 #endif
-            was_drawn = g_vk_drawn;
+            was_drawn = vk_drawn();
             if (d > 50000000) {
                 slow_frames++;
 #if defined(SNX_TRACY)
@@ -1061,7 +1069,6 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
         vk_bl_scratch_trim();
         vk_mem_release_run();
         vk_mem_trim(0, 0);
-        vk_astc_auto_present(); /* after the trim: Exact again for astc_mode's Auto where the room is back */
         SNX_PLOT("vk pres maintenance ms", (double)(plat_ns() - t_maint) / 1e6);
         if (g_vk_present % 600 == 0) {
             char cs_why[256];
@@ -1073,7 +1080,7 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                 "%llu descriptor sets written, %llu reused (%u descriptor pools, %llu sets with texture arrays taken "
                 "from them); "
                 "%llu draws kept an earlier one's shaders and pipeline (%llu checked), %llu the last one's targets\n",
-                (unsigned long long)g_vk_drawn, (unsigned long long)g_vk_skipped, (unsigned long long)g_vk_mesh_draws,
+                (unsigned long long)vk_drawn(), (unsigned long long)g_vk_skipped, (unsigned long long)g_vk_mesh_draws,
                 (unsigned long long)(g_vk_mesh_draws - g_vk_mesh_drawn), (unsigned long long)g_vk_mesh_task_compute,
                 (unsigned long long)g_vk_dispatches,
                 (unsigned long long)g_vk_cs_batches,
@@ -1089,7 +1096,7 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                 /* the GPU thread's cost of the work it replays, a measure that doesn't hang on how fast the scene
                    runs: its busy time a present, and that time over the draws and dispatches it set up */
                 static u64 busy_was, drawn_was, disp_was;
-                const u64 busy = gpu_thread_busy_ns() - busy_was, drawn = g_vk_drawn - drawn_was,
+                const u64 busy = gpu_thread_busy_ns() - busy_was, drawn = vk_drawn() - drawn_was,
                           disp = g_vk_dispatches - disp_was;
                 if (drawn + disp)
                     LOG("vulkan: the GPU thread over the last 600 presents: busy %.2f ms a present, %.2f us a draw "
@@ -1097,7 +1104,7 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                         (double)busy / 1e6 / 600, (double)busy / 1e3 / (double)(drawn + disp), (double)drawn / 600,
                         (double)disp / 600);
                 busy_was += busy;
-                drawn_was = g_vk_drawn;
+                drawn_was = vk_drawn();
                 disp_was = g_vk_dispatches;
             }
             vk_render_stats_log();
@@ -1141,6 +1148,7 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                     (unsigned long long)(slowest_ns / 1000000));
                 vk_tex_check_log();
                 vk_tex_take_log();
+                vk_stamp_log(600);
                 u64 folds, fold_pipes, fold_dropped;
                 vk_shader_fold_stats(&folds, &fold_pipes, &fold_dropped);
                 if (folds)
@@ -1212,6 +1220,26 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                         (unsigned long long)(vk_bc7_cache_max() >> 20), (unsigned long long)cache.stored,
                         (unsigned long long)cache.evicted, (unsigned long long)cache.refused,
                         (unsigned long long)(cache.released >> 20));
+                u64 choice_levels, choice_bytes, choice_given, choice_known;
+                vk_bc7_choices_stats(&choice_levels, &choice_bytes, &choice_given, &choice_known);
+                if (choice_levels || choice_given)
+                    LOG("vulkan: the BC7 encoder's choices: %llu of the %llu blocks of kept levels encoded since the start took a kept "
+                        "one in place of the search; %llu levels' kept (%llu KB), written at the exit\n",
+                        (unsigned long long)choice_known, (unsigned long long)choice_given,
+                        (unsigned long long)choice_levels, (unsigned long long)(choice_bytes >> 10));
+                VkBc7LaterTime lt;
+                vk_bc7_later_time(&lt);
+                if (lt.strips || lt.untimed)
+                    LOG("vulkan: the BC7 encoder between frames on the GPU since the start: %llu strips, %.1f ms for "
+                        "%llu blocks (%.0f ns a block), %llu of them given a kept choice; strips whose every block had "
+                        "one %.0f ns a block (%llu blocks), strips with none %.0f ns a block (%llu blocks); %llu strips "
+                        "found no timestamps free\n",
+                        (unsigned long long)lt.strips, (double)lt.ns / 1e6, (unsigned long long)lt.blocks,
+                        lt.blocks ? (double)lt.ns / (double)lt.blocks : 0.0, (unsigned long long)lt.known,
+                        lt.all_blocks ? (double)lt.all_ns / (double)lt.all_blocks : 0.0,
+                        (unsigned long long)lt.all_blocks,
+                        lt.none_blocks ? (double)lt.none_ns / (double)lt.none_blocks : 0.0,
+                        (unsigned long long)lt.none_blocks, (unsigned long long)lt.untimed);
                 VkLaterStats later;
                 vk_tex_later_stats(&later);
                 if (later.made || later.waiting || later.restarted || later.went_hot)
@@ -1231,7 +1259,6 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                         (unsigned long long)bg.quick, (unsigned long long)bg.made, (unsigned long long)bg.finished,
                         (unsigned long long)bg.pending, (unsigned long long)bg.stored,
                         (unsigned long long)bg.gpu_pieces, (unsigned long long)bg.loaded, (unsigned long long)bg.hits);
-                vk_astc_auto_say();
                 vk_astc_kind_say();
                 vk_astc_quick_say();
                 u64 sparse_binds, sparse_ns;
@@ -1289,14 +1316,26 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                     (unsigned long long)(bbuf >> 20), (unsigned long long)(usage >> 20),
                     (unsigned long long)(budget >> 20), (unsigned long long)(trimmed >> 20),
                     (unsigned long long)(vk_surf_ended_freed() >> 20));
+                /* the same textures and targets by what their images hold: where the GPU's memory goes by format */
+                if (g_settings.vram_by_format) vk_surf_census_log("every 600 presents, vram_by_format=1");
                 VkRtKinds k;
                 vk_rt_kinds(&k);
+                /* the copies held by the reason they were made for: a corner, a draw sampling its target... */
+                char by[512] = "";
+                int at = 0;
+                for (int w = 0; w < VK_RT_COPY_N && at >= 0 && (size_t)at < sizeof by; w++)
+                    if (k.copies_by[w])
+                        at +=
+                            snprintf(by + at, sizeof by - (size_t)at, "%s%u for %s (%llu MB)", at ? ", " : "",
+                                     k.copies_by[w], vk_rt_copy_why(w), (unsigned long long)(k.copy_bytes_by[w] >> 20));
                 LOG("vulkan: render targets by what they hold: %u that later ones drew all over (%llu MB, %u parked), "
                     "%u that memory holds or that hold nothing (%llu MB, %u parked), %u with pixels memory lacks (%llu "
-                    "MB, %u parked); %u copies of them (%llu MB); %llu MB let go that the frames in flight still hold\n",
+                    "MB, %u parked); %u copies of them (%llu MB%s%s), %llu let go so far as no bind asked for them "
+                    "(%llu MB); %llu MB let go that the frames in flight still hold\n",
                     k.n[0], (unsigned long long)(k.bytes[0] >> 20), k.parked[0], k.n[1],
                     (unsigned long long)(k.bytes[1] >> 20), k.parked[1], k.n[2], (unsigned long long)(k.bytes[2] >> 20),
-                    k.parked[2], k.copies, (unsigned long long)(k.copy_bytes >> 20),
+                    k.parked[2], k.copies, (unsigned long long)(k.copy_bytes >> 20), at ? ": " : "", by,
+                    (unsigned long long)k.copies_gone, (unsigned long long)(k.copies_gone_bytes >> 20),
                     (unsigned long long)(vk_deferred_bytes() >> 20));
             }
             vk_tex_report_log();
@@ -1949,6 +1988,7 @@ static void vkr_reset(void) {
 static void vk_save(int at_exit) {
     if (at_exit) vk_pipeline_file_save();
     if (at_exit) vk_cb_dynamic_save(); /* the constant buffers' moves, which the next start chooses from */
+    if (at_exit) vk_bc7_choices_save(); /* the BC7 encoder's choices, which the next start skips the search with */
     vk_pipeline_save(at_exit);
 }
 const Renderer vk_renderer = {

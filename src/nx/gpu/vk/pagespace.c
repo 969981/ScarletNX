@@ -562,7 +562,7 @@ static void order_note(PgUse* u, u32* n, int* all, u64 lo, u64 hi, u64 work) {
 static void order_use(u64 lo, u64 hi, int write, int ordered) {
     if (!g_pages.owners) return; /* no draw has written here: every binding reads, and the copies take their own */
     order_begin();
-    u64 work = g_vk_drawn + g_vk_dispatches;
+    u64 work = vk_drawn() + g_vk_dispatches;
     int wait = order_meets(g_pages.order.wr, g_pages.order.nwr, g_pages.order.wr_all, lo, hi, work);
     if (write) {
         wait = (ordered || g_pages.order.required) &&
@@ -892,6 +892,7 @@ int vk_pages_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     return 1;
 }
 void vk_pages_read(u64 gva, u64 len) {
+    vk_shared_note(17);
     u64 cpu = 0;
     g_pages.stats.again++;
     if (g_pages.on > 0 && g_pages.owners && gmmu_run(gva, len, &cpu) == len) order_use(cpu, cpu + len, 0, 0);

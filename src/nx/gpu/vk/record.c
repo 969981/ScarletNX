@@ -25,6 +25,7 @@
 #include "nx/runtime/platform/tracy.h"
 
 typedef void (*RecFn)(const void* args);
+#define REC_AL(n) (((n) + 15) & ~(u64)15)
 typedef struct {
     RecFn fn; /* NULL: skip to the start of the ring */
     u64 size; /* of the packet, header included, a multiple of 16 */
@@ -183,7 +184,11 @@ u64 vk_rec_behind(void) {
 }
 
 /* a command for cb goes through the ring */
+static int list_names(VkCommandBuffer cb);
 static int rec_on(VkCommandBuffer cb) {
+    /* a list's: the command buffers its packets name (a split run's, which the renderer thread may have submitted
+       since: the splice names the ring's current ones) */
+    if (list_names(cb)) return 1;
     return g_rec > 0 && (cb == g_rec_cb || (cb && cb == vk_cmd_upload_recording()));
 }
 
@@ -235,8 +240,53 @@ static int room_wait(u64 more, u64 until) {
         pm_unlock(&g_m);
     }
 }
+/* A worker's command list (parallel draw batches, docs/dev/parallel-draw-batches.md): while a thread has one
+   (vk_rec_list_begin), its packets go there in the ring's format, not into the ring. The renderer thread later puts a
+   finished list into the ring in its batch's order (vk_rec_list_splice). A packet's arguments hold no pointer into the
+   ring, so a packet moves as bytes */
+struct VkRecList {
+    u8* buf;
+    u64 used, cap;
+    int failed; /* out of memory: the batch is set up again on the renderer thread */
+    /* the frame's and the uploads' command buffers its packets name, and the submission they were recorded in
+       (vk_rec_list_names): a later submission put both in the queue, and the splice names the ring's current ones */
+    VkCommandBuffer named, named_up;
+    u64 named_submit;
+};
+static _Thread_local VkRecList* t_list;
+static int list_names(VkCommandBuffer cb) { return t_list && cb && (cb == t_list->named || cb == t_list->named_up); }
+int vk_rec_list_names_cb(VkCommandBuffer cb) { return list_names(cb); }
+static VkRecList* list_pause_at(const char* why);
+#define list_pause() list_pause_at(__func__)
+static void list_resume(VkRecList* l);
+static void* list_push(RecFn fn, u64 size) {
+    VkRecList* l = t_list;
+    const u64 need = (sizeof(RecHdr) + size + 15) & ~15ull;
+    if (l->used + need > l->cap) {
+        u64 cap = l->cap ? l->cap : 64u << 10;
+        while (cap < l->used + need) cap *= 2;
+        u8* buf = realloc(l->buf, (size_t)cap);
+        if (!buf) {
+            l->failed = 1;
+            l->used = 0; /* the batch is thrown away: its packets may as well go over each other */
+            if (need > l->cap) fatal("vulkan: no memory for a worker's command list\n");
+        } else {
+            l->buf = buf;
+            l->cap = cap;
+        }
+    }
+    RecHdr* h = (RecHdr*)(void*)(l->buf + l->used);
+    h->fn = fn;
+    h->size = need;
+    l->used += need;
+    return h + 1;
+}
 /* room for a packet of size bytes of arguments, filled in and then made known by rec_commit */
 static void* rec_push(RecFn fn, u64 size) {
+    if (t_list) {
+        if (fn != barrier_run) barrier_flush();
+        return list_push(fn, size);
+    }
     if (fn != barrier_run) barrier_flush(); /* a pending batch of barriers ends before any other command */
     u64 need = (sizeof(RecHdr) + size + 15) & ~15ull, at = g_pending & (REC_CAP - 1);
     /* one that could never fit would wait for room forever, with vk_lock held and every thread that takes it behind */
@@ -259,7 +309,119 @@ static void* rec_push(RecFn fn, u64 size) {
     return h + 1;
 }
 static void rec_commit(void) {
-    if (g_pending - g_published >= REC_PUBLISH) publish();
+    if (!t_list && g_pending - g_published >= REC_PUBLISH) publish();
+}
+void vk_rec_list_begin(VkRecList* l) {
+    l->used = 0;
+    l->failed = 0;
+    t_list = l;
+}
+int vk_rec_list_end(void) {
+    barrier_flush(); /* the thread's batch of barriers, into the list */
+    const int ok = t_list && !t_list->failed;
+    t_list = NULL;
+    return ok;
+}
+VkRecList* vk_rec_list_new(void) { return calloc(1, sizeof(VkRecList)); }
+u64 vk_rec_list_bytes(const VkRecList* l) { return l->used; }
+/* A command that works on the ring itself (a command buffer's begin, a submit, a drain): from a thread with a list,
+   its commands so far go into the ring first, in their order, then the command runs on the ring, and the list goes on
+   empty. Only while the renderer thread waits for this one (a batch run in turn), as the ring has one producer */
+static _Thread_local int t_list_parallel; /* the ring's producer runs meanwhile (vk_rec_list_parallel) */
+void vk_rec_list_parallel(int on) { t_list_parallel = on; }
+/* a split run's worker that needs the ring or the frame's state itself: from here as a serial batch's, once the
+   renderer thread's half is in the ring (vk_split_go_serial) */
+void vk_rec_list_serial(void) {
+    if (!t_list_parallel) return;
+    vk_split_go_serial();
+    t_list_parallel = 0;
+    /* its list into the ring now, before the caller reads the frame's command buffers: the splice names the ring's
+       current ones (and may begin the uploads' command buffer) */
+    list_resume(list_pause());
+}
+static VkRecList* list_pause_at(const char* why) {
+    VkRecList* l = t_list;
+    if (!l) return NULL;
+    barrier_flush(); /* the list's batch of barriers, into the list before it goes into the ring */
+    (void)why;
+    vk_rec_list_serial();
+    t_list = NULL;
+    vk_rec_list_splice(l);
+    l->used = 0;
+    return l;
+}
+static void list_resume(VkRecList* l) {
+    if (l) t_list = l;
+}
+void vk_rec_list_flush(void) { list_resume(list_pause()); }
+/* A deferred call (vk_rec_defer) in a list: the packet's function marks it, and its arguments are the call's function
+   and its own arguments. The recording thread never runs one: the splice does, on the renderer thread */
+typedef struct {
+    VkDeferFn fn;
+    u64 size;
+} DeferArgs;
+static void deferred_run(const void* p) {
+    (void)p;
+    fatal("vulkan: a deferred call reached the recording thread\n");
+}
+void vk_rec_defer(VkDeferFn fn, const void* arg, u64 size) {
+    if (!t_list) { /* no list: the call is in its place now */
+        fn(arg);
+        return;
+    }
+    DeferArgs* x = list_push(deferred_run, REC_AL(sizeof(DeferArgs)) + size);
+    *x = (DeferArgs){fn, size};
+    if (size) memcpy((u8*)x + REC_AL(sizeof *x), arg, (size_t)size);
+}
+int vk_rec_listing(void) { return t_list != NULL; }
+/* a list's deferred call is running (vk_rec_list_splice): a pass the list's commands began may be open in the ring,
+   which the splicing thread's own pass state doesn't know */
+static int g_splicing;
+int vk_rec_splicing(void) { return g_splicing; }
+void vk_rec_list_names(VkRecList* l, VkCommandBuffer cb, VkCommandBuffer up) {
+    l->named = cb;
+    l->named_up = up;
+    l->named_submit = vk_submit_number();
+}
+/* A packet's command buffer is the first member of its arguments, in each packet that names one (the argument
+   structs above). A list's packets name the command buffers of when they were recorded (named, named_up). Where
+   the ring submitted since (the renderer thread's half of a split run waited for the GPU), the splice puts in the
+   ring's current ones: the commands keep their order, across the submission. The packets with no command buffer
+   start with a function, a string or small counts, never a command buffer's handle */
+static void list_rename(VkRecList* l, u8* args, u64 n) {
+    if (n < sizeof(VkCommandBuffer)) return;
+    VkCommandBuffer cb;
+    memcpy(&cb, args, sizeof cb);
+    if (cb == l->named)
+        cb = vk_cmd();
+    else if (cb == l->named_up)
+        cb = vk_cmd_upload(1);
+    else
+        return;
+    memcpy(args, &cb, sizeof cb);
+}
+void vk_rec_list_splice(VkRecList* l) {
+    barrier_flush(); /* this thread's batch of barriers comes before the list's commands */
+    const int rename = l->named && vk_submit_number() != l->named_submit;
+    for (u64 at = 0; at < l->used;) {
+        const RecHdr* h = (const RecHdr*)(const void*)(l->buf + at);
+        const u64 args = h->size - sizeof(RecHdr);
+        if (h->fn == deferred_run) { /* the call, here, in the list's order: its commands go into the ring now */
+            DeferArgs x;
+            memcpy(&x, h + 1, sizeof x);
+            barrier_flush();
+            g_splicing++;
+            x.fn((const u8*)(h + 1) + REC_AL(sizeof x));
+            g_splicing--;
+        } else {
+            u8* p = rec_push(h->fn, args);
+            memcpy(p, h + 1, (size_t)args);
+            if (rename) list_rename(l, p, args);
+        }
+        at += h->size;
+    }
+    rec_commit();
+    l->named = l->named_up = VK_NULL_HANDLE; /* the rest is recorded after it, against the ring's own */
 }
 
 /* Runs of draws (vk_draw_runs=1): whether one Vulkan call could take a direct draw and the one before it, from what
@@ -270,7 +432,13 @@ static void rec_commit(void) {
    value with the last one of its slot, since the renderer binds some again that did not change; the commands that
    are not bindings are told by their bytes in the ring, which the bindings' bytes do not add up to. Commands for the
    upload command buffer go through the ring too and end a run here as any other does */
-enum { RUN_INDEX_AT = 1, RUN_BOUND = 2, RUN_OTHER = 4 };
+/* RUN_SHAPE: another index buffer or type, another kind of draw or other instances, which a multi-draw can't take and
+   a device-generated sequence can (its own index buffer and draw tokens). RUN_DESC: descriptor sets or their offsets,
+   which no device-generated token binds. The fourth key counts the runs one device-generated execute could take: of
+   one pipeline, with push constants, vertex and index buffers and the draws' own numbers changing */
+/* RUN_OFFSETS_ONLY: the same sets bound again with other dynamic offsets, which the fifth key lets a run take: the
+   runs once those offsets go to push constants (D1) */
+enum { RUN_INDEX_AT = 1, RUN_BOUND = 2, RUN_OTHER = 4, RUN_SHAPE = 8, RUN_DESC = 16, RUN_OFFSETS_ONLY = 32 };
 enum { RUN_SETS = 1, RUN_PUSH, RUN_PUSH_DATA, RUN_OFFSETS, RUN_VERTEX_BUFFERS, RUN_VERTEX_AT };
 static struct {
     u64 at, known;                       /* g_pending after the last direct draw, and the bindings' bytes since */
@@ -304,7 +472,7 @@ static void run_index(VkBuffer buffer, u64 at, VkIndexType type, u64 bytes) {
     u64 size = type == VK_INDEX_TYPE_UINT16 ? 2 : type == VK_INDEX_TYPE_UINT32 ? 4 : 1;
     u64 apart = at > g_runs.index_at ? at - g_runs.index_at : g_runs.index_at - at;
     if (buffer != g_runs.index_buffer || type != g_runs.index_type || apart % size)
-        g_runs.since |= RUN_OTHER;
+        g_runs.since |= RUN_SHAPE;
     else if (apart)
         g_runs.since |= RUN_INDEX_AT;
     g_runs.index_buffer = buffer;
@@ -315,10 +483,12 @@ static void run_index(VkBuffer buffer, u64 at, VkIndexType type, u64 bytes) {
 /* a direct draw whose packet starts at was in the ring */
 static void run_draw(u32 kind, u32 instances, u32 first_instance, u64 was) {
     u32 since = g_runs.since;
-    if (was - g_runs.at != g_runs.known || kind != g_runs.kind || instances != g_runs.instances ||
-        first_instance != g_runs.first_instance)
-        since |= RUN_OTHER;
-    const u32 ends[VK_REC_RUN_KEYS] = {RUN_INDEX_AT | RUN_BOUND | RUN_OTHER, RUN_BOUND | RUN_OTHER, RUN_OTHER};
+    if (was - g_runs.at != g_runs.known) since |= RUN_OTHER;
+    if (kind != g_runs.kind || instances != g_runs.instances || first_instance != g_runs.first_instance)
+        since |= RUN_SHAPE;
+    const u32 ends[VK_REC_RUN_KEYS] = {RUN_INDEX_AT | RUN_BOUND | RUN_OTHER | RUN_SHAPE,
+                                       RUN_BOUND | RUN_OTHER | RUN_SHAPE, RUN_OTHER | RUN_SHAPE,
+                                       RUN_OTHER | RUN_DESC | RUN_OFFSETS_ONLY, RUN_OTHER | RUN_DESC};
     g_runs.n.draws++;
     for (u32 k = 0; k < VK_REC_RUN_KEYS; k++) {
         if (!g_runs.length[k] || (since & ends[k])) {
@@ -352,15 +522,19 @@ void vk_rec_runs_log(void) {
     LOG("vulkan: runs of direct draws in the last 600 presents (vk_draw_runs=1): %llu draws. With nothing between "
         "two draws: %llu runs, %.2f draws each, the longest %llu. With the index buffer's offset alone: %llu runs, "
         "%.2f each, the longest %llu. With descriptors, push constants and vertex buffer offsets too: %llu runs, "
-        "%.2f each, the longest %llu\n",
+        "%.2f each, the longest %llu. For one device-generated execute (push constants, vertex and index buffers and "
+        "the draws' numbers change, nothing else): %llu runs, %.2f each, the longest %llu. The same with the "
+        "descriptor sets' dynamic offsets changing too (once they are push constants): %llu runs, %.2f each, the "
+        "longest %llu\n",
         (unsigned long long)draws, (unsigned long long)runs[0], each[0], (unsigned long long)n->longest[0],
         (unsigned long long)runs[1], each[1], (unsigned long long)n->longest[1], (unsigned long long)runs[2], each[2],
-        (unsigned long long)n->longest[2]);
+        (unsigned long long)n->longest[2], (unsigned long long)runs[3], each[3], (unsigned long long)n->longest[3],
+        (unsigned long long)runs[4], each[4], (unsigned long long)n->longest[4]);
     for (u32 k = 0; k < VK_REC_RUN_KEYS; k++) g_runs.n.longest[k] = 0;
     g_runs.logged = g_runs.n;
 }
 
-int vk_rec_sync_until(u64 until) {
+static int vk_rec_sync_until_ring(u64 until) {
     int drained = 1;
     if (g_rec <= 0) return 1;
     /* The recording thread moves g_tail itself, after the packet it runs returns. A wait from one of its own packets
@@ -375,6 +549,12 @@ int vk_rec_sync_until(u64 until) {
     drained = room_wait(REC_CAP, until); /* all of the ring's room: everything pending made */
     vk_unlock();
     return drained;
+}
+int vk_rec_sync_until(u64 until) {
+    VkRecList* const paused = list_pause();
+    const int r = vk_rec_sync_until_ring(until);
+    list_resume(paused);
+    return r;
 }
 void vk_rec_sync(void) { (void)vk_rec_sync_until(VK_REC_FOREVER); }
 
@@ -405,7 +585,7 @@ void vk_rec_run(void (*fn)(void*), void* arg) {
    what the ring holds after it, the next submission's commands, is no business of q's. Draining the whole ring held a
    compute batch's submission until those commands were recorded too */
 static u64 g_submit_end; /* the ring's position after the last submission's packet (vk_lock) */
-void vk_rec_queue(VkQueue q) {
+static void vk_rec_queue_ring(VkQueue q) {
     if (q != g_vk.gfx || g_rec <= 0) return;
     if (atomic_load_explicit(&g_rec_tid, memory_order_acquire) == plat_tid()) return; /* vk_rec_sync_until's */
     vk_lock();                                                                        /* no packet is added meanwhile */
@@ -413,6 +593,11 @@ void vk_rec_queue(VkQueue q) {
     if (atomic_load_explicit(&g_tail, memory_order_seq_cst) < g_submit_end)
         room_wait(REC_CAP - (g_pending - g_submit_end), VK_REC_FOREVER);
     vk_unlock();
+}
+void vk_rec_queue(VkQueue q) {
+    VkRecList* const paused = list_pause();
+    vk_rec_queue_ring(q);
+    list_resume(paused);
 }
 
 /* The graphics and the compute queue's locks (vk_queue_lock): this thread submits, presents and binds sparse memory
@@ -430,7 +615,7 @@ static void begin_run(const void* p) {
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     VK_OK(vkBeginCommandBuffer(*(const VkCommandBuffer*)p, &bi));
 }
-void vk_rec_begin(VkCommandBuffer cb) {
+static void vk_rec_begin_ring(VkCommandBuffer cb) {
     g_rec_cb = cb;
     if (!rec_enabled()) {
         begin_run(&cb);
@@ -438,13 +623,23 @@ void vk_rec_begin(VkCommandBuffer cb) {
     }
     *(VkCommandBuffer*)rec_push(begin_run, sizeof cb) = cb;
 }
+void vk_rec_begin(VkCommandBuffer cb) {
+    VkRecList* const paused = list_pause();
+    vk_rec_begin_ring(cb);
+    list_resume(paused);
+}
 
-void vk_rec_begin_upload(VkCommandBuffer cb) {
+static void vk_rec_begin_upload_ring(VkCommandBuffer cb) {
     if (!rec_enabled()) {
         begin_run(&cb);
         return;
     }
     *(VkCommandBuffer*)rec_push(begin_run, sizeof cb) = cb;
+}
+void vk_rec_begin_upload(VkCommandBuffer cb) {
+    VkRecList* const paused = list_pause();
+    vk_rec_begin_upload_ring(cb);
+    list_resume(paused);
 }
 
 typedef struct {
@@ -506,7 +701,7 @@ static void submit_run(const void* p) {
         VK_OK(vkSignalSemaphore(g_vk.dev, &ss));
     }
 }
-void vk_rec_submit(VkCommandBuffer up, VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw,
+static void vk_rec_submit_ring(VkCommandBuffer up, VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw,
                    const VkSemaphoreSubmitInfo* s, u32 ns) {
     Submit x = {.up = up, .cb = cb, .nw = nw, .ns = ns, .timeline = s[0].semaphore, .value = s[0].value,
                  .queued = plat_ns()};
@@ -522,6 +717,12 @@ void vk_rec_submit(VkCommandBuffer up, VkCommandBuffer cb, const VkSemaphoreSubm
     *(Submit*)rec_push(submit_run, sizeof x) = x;
     g_submit_end = g_pending;
     publish(); /* the timeline value is waited for by whoever needs the work done */
+}
+void vk_rec_submit(VkCommandBuffer up, VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw,
+                   const VkSemaphoreSubmitInfo* s, u32 ns) {
+    VkRecList* const paused = list_pause();
+    vk_rec_submit_ring(up, cb, w, nw, s, ns);
+    list_resume(paused);
 }
 
 void vk_rec_call(void (*fn)(const void* arg), const void* arg, u64 size) {
@@ -738,8 +939,8 @@ static int rec_drop_draw(void) {
     return 1;
 }
 /* the programs of the draws recorded next (rec_draw_tag), which their checkpoints carry: the GPU thread's */
-static u64 g_rec_tag[2];
-static u32 g_rec_src; /* where the draw's vertices, indices and constants were bound (vk_buf_sources) */
+static _Thread_local u64 g_rec_tag[2];
+static _Thread_local u32 g_rec_src; /* where the draw's vertices, indices and constants were bound (vk_buf_sources) */
 void rec_draw_tag(u64 first, u64 second, u32 sources) {
     g_rec_tag[0] = first;
     g_rec_tag[1] = second;
@@ -1183,7 +1384,6 @@ void rec_CmdCopyMemoryIndirectKHR(VkCommandBuffer cb, const VkCopyMemoryIndirect
 }
 /* ------------------------------------------------------------ commands with arrays, copied after their arguments */
 /* the packet's arrays follow its arguments, each at a multiple of 16 */
-#define REC_AL(n) (((n) + 15) & ~(u64)15)
 
 typedef struct {
     VkCommandBuffer cb;
@@ -1348,11 +1548,16 @@ void rec_CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPip
     *x = (SetsArgs){cb, bp, layout, first, n, ndyn};
     memcpy((u8*)x + so, sets, n * sizeof *sets);
     if (ndyn) memcpy((u8*)x + dof, dyn, ndyn * sizeof *dyn);
-    if (g_settings.draw_run_stats && bp == VK_PIPELINE_BIND_POINT_GRAPHICS)
-        run_bound(
-            RUN_SETS, first,
-            run_hash(run_hash(run_hash(n, &layout, sizeof layout), sets, n * sizeof *sets), dyn, ndyn * sizeof *dyn),
-            g_pending - was, RUN_BOUND);
+    if (g_settings.draw_run_stats && bp == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        const u64 handles = run_hash(run_hash(n, &layout, sizeof layout), sets, n * sizeof *sets);
+        /* the sets' handles in their own slot: where only the offsets moved, a run of the fifth key goes on */
+        const u32 before = g_runs.since;
+        run_bound(RUN_SETS, first + 16, handles, 0, RUN_DESC);
+        const int handles_moved = (g_runs.since & ~before & RUN_DESC) != 0;
+        g_runs.since = before;
+        run_bound(RUN_SETS, first, run_hash(handles, dyn, ndyn * sizeof *dyn), g_pending - was,
+                  RUN_BOUND | (handles_moved ? RUN_DESC : RUN_OFFSETS_ONLY));
+    }
     rec_commit();
 }
 
@@ -1411,7 +1616,7 @@ void rec_CmdSetDescriptorBufferOffsetsBP(VkCommandBuffer cb, VkPipelineBindPoint
     if (g_settings.draw_run_stats)
         run_bound(RUN_OFFSETS, first,
                   run_hash(run_hash(count, &layout, sizeof layout), args.offsets, sizeof args.offsets), g_pending - was,
-                  RUN_BOUND);
+                  RUN_BOUND | RUN_OFFSETS_ONLY);
     rec_commit();
 }
 
@@ -1874,7 +2079,7 @@ static int barrier_chained(const VkDependencyInfo* d) {
      barrier's dependency chains after the first one's: a copy, a barrier from the copy to compute, then a barrier
      from compute to the fragment stage orders the copy before the fragment stage too. One call loses that chain. */
 #define BAR_BATCH_CAP 64
-static struct {
+typedef struct {
     VkCommandBuffer cb;
     VkDependencyFlags flags;
     u32 nm, nb, ni;
@@ -1883,21 +2088,30 @@ static struct {
     VkImageMemoryBarrier2 img[BAR_BATCH_CAP];
     VkImage images[BAR_BATCH_CAP]; /* the image of img[i], to keep two barriers on one image apart */
     VkPipelineStageFlags2 dst;     /* the stages of the batch's second scope, all its barriers' */
-} g_bar_batch;
+} BarBatch;
+/* The ring's batch is one for all the threads that record into the ring (under vk_lock): the next packet of any of
+   them ends it, before a submit or a new begin of its command buffer. A thread that records into its own list
+   (VkRecList, a split run's worker) batches apart, into that list */
+static BarBatch g_ring_bar;
+/* a list's batch, for each draw slot (vk_render_slot): not thread-local, as each thread's storage holds every
+   thread-local of the program, at most 16 KiB (the runtime_tls test) */
+static BarBatch g_list_bar[VK_RC_SLOTS];
+static BarBatch* bar_batch(void) { return t_list ? &g_list_bar[vk_render_slot()] : &g_ring_bar; }
 u64 g_barrier_merged; /* barriers that shared a call with an earlier one (vk_rec_command_report) */
 static void barrier_flush(void) {
-    if (!g_bar_batch.nm && !g_bar_batch.nb && !g_bar_batch.ni) return;
-    u32 nm = g_bar_batch.nm, nb = g_bar_batch.nb, ni = g_bar_batch.ni;
-    g_bar_batch.nm = g_bar_batch.nb = g_bar_batch.ni = 0;
-    g_bar_batch.dst = 0;
+    BarBatch* const bb = bar_batch();
+    if (!bb->nm && !bb->nb && !bb->ni) return;
+    u32 nm = bb->nm, nb = bb->nb, ni = bb->ni;
+    bb->nm = bb->nb = bb->ni = 0;
+    bb->dst = 0;
     u64 h = REC_AL(sizeof(BarrierArgs)), mn = REC_AL(nm * sizeof(VkMemoryBarrier2)),
         bn = REC_AL(nb * sizeof(VkBufferMemoryBarrier2));
     BarrierArgs* x = rec_push(barrier_run, h + mn + bn + ni * sizeof(VkImageMemoryBarrier2));
     u8* q = (u8*)x + h;
-    *x = (BarrierArgs){g_bar_batch.cb, g_bar_batch.flags, nm, nb, ni};
-    memcpy(q, g_bar_batch.mem, nm * sizeof(VkMemoryBarrier2));
-    memcpy(q + mn, g_bar_batch.buf, nb * sizeof(VkBufferMemoryBarrier2));
-    memcpy(q + mn + bn, g_bar_batch.img, ni * sizeof(VkImageMemoryBarrier2));
+    *x = (BarrierArgs){bb->cb, bb->flags, nm, nb, ni};
+    memcpy(q, bb->mem, nm * sizeof(VkMemoryBarrier2));
+    memcpy(q + mn, bb->buf, nb * sizeof(VkBufferMemoryBarrier2));
+    memcpy(q + mn + bn, bb->img, ni * sizeof(VkImageMemoryBarrier2));
     rec_commit();
 }
 /* whether a scope's stages src take any of dst's: ALL_COMMANDS and ALL_GRAPHICS take every stage (for this test) */
@@ -1928,29 +2142,30 @@ void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo* d) {
         vkCmdPipelineBarrier2(cb, d);
         return;
     }
-    int apart = g_bar_batch.cb != cb || g_bar_batch.flags != d->dependencyFlags ||
-                g_bar_batch.nm + d->memoryBarrierCount > BAR_BATCH_CAP ||
-                g_bar_batch.nb + d->bufferMemoryBarrierCount > BAR_BATCH_CAP ||
-                g_bar_batch.ni + d->imageMemoryBarrierCount > BAR_BATCH_CAP ||
-                stages_meet(barrier_stages(d, 0), g_bar_batch.dst);
+    BarBatch* const bb = bar_batch();
+    int apart = bb->cb != cb || bb->flags != d->dependencyFlags ||
+                bb->nm + d->memoryBarrierCount > BAR_BATCH_CAP ||
+                bb->nb + d->bufferMemoryBarrierCount > BAR_BATCH_CAP ||
+                bb->ni + d->imageMemoryBarrierCount > BAR_BATCH_CAP ||
+                stages_meet(barrier_stages(d, 0), bb->dst);
     for (u32 i = 0; i < d->imageMemoryBarrierCount && !apart; i++)
-        for (u32 j = 0; j < g_bar_batch.ni && !apart; j++)
-            if (d->pImageMemoryBarriers[i].image == g_bar_batch.images[j]) apart = 1;
+        for (u32 j = 0; j < bb->ni && !apart; j++)
+            if (d->pImageMemoryBarriers[i].image == bb->images[j]) apart = 1;
     if (apart) barrier_flush();
-    else if (g_bar_batch.nm || g_bar_batch.nb || g_bar_batch.ni) g_barrier_merged++;
-    g_bar_batch.cb = cb;
-    g_bar_batch.flags = d->dependencyFlags;
-    memcpy(g_bar_batch.mem + g_bar_batch.nm, d->pMemoryBarriers, d->memoryBarrierCount * sizeof(VkMemoryBarrier2));
-    memcpy(g_bar_batch.buf + g_bar_batch.nb, d->pBufferMemoryBarriers,
+    else if (bb->nm || bb->nb || bb->ni) g_barrier_merged++;
+    bb->cb = cb;
+    bb->flags = d->dependencyFlags;
+    memcpy(bb->mem + bb->nm, d->pMemoryBarriers, d->memoryBarrierCount * sizeof(VkMemoryBarrier2));
+    memcpy(bb->buf + bb->nb, d->pBufferMemoryBarriers,
            d->bufferMemoryBarrierCount * sizeof(VkBufferMemoryBarrier2));
     for (u32 i = 0; i < d->imageMemoryBarrierCount; i++) {
-        g_bar_batch.img[g_bar_batch.ni + i] = d->pImageMemoryBarriers[i];
-        g_bar_batch.images[g_bar_batch.ni + i] = d->pImageMemoryBarriers[i].image;
+        bb->img[bb->ni + i] = d->pImageMemoryBarriers[i];
+        bb->images[bb->ni + i] = d->pImageMemoryBarriers[i].image;
     }
-    g_bar_batch.nm += d->memoryBarrierCount;
-    g_bar_batch.nb += d->bufferMemoryBarrierCount;
-    g_bar_batch.ni += d->imageMemoryBarrierCount;
-    g_bar_batch.dst |= barrier_stages(d, 1);
+    bb->nm += d->memoryBarrierCount;
+    bb->nb += d->bufferMemoryBarrierCount;
+    bb->ni += d->imageMemoryBarrierCount;
+    bb->dst |= barrier_stages(d, 1);
 }
 
 typedef struct {
@@ -2031,7 +2246,7 @@ void rec_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri) {
 #define REC_SPARE_SETS  32
 #define REC_SPARE_KINDS 16
 static VkDescriptorSet g_rset[REC_SETS];
-static u32 g_rset_next;
+static _Atomic u32 g_rset_next; /* a worker's list makes sets too (VkRecList) */
 typedef struct {
     VkDescriptorPool pool[64];
     int npool, ipool;
@@ -2044,7 +2259,9 @@ typedef struct {
     } spare[REC_SPARE_KINDS];
 } RecPools;
 static RecPools g_rpools[VK_FRAMES];
-static u32 g_frame_sets[VK_FRAMES]; /* stand-ins handed out in each slot since its reset (the GPU thread's count) */
+/* stand-ins handed out in each slot since its reset (the GPU thread's count): atomic, as both of draw_batches=2's
+   threads make sets with no share lock (vk_rec_new_set) */
+static _Atomic u32 g_frame_sets[VK_FRAMES];
 
 static int rec_set_standin(VkDescriptorSet s) { return ((u64)(uintptr_t)s & ~(u64)(REC_SETS - 1)) == REC_STANDIN; }
 static VkDescriptorSet rec_set_real(VkDescriptorSet s) {
@@ -2098,12 +2315,12 @@ static void frame_reset_run(const void* p) {
     memset(f->spare, 0, sizeof f->spare);
 }
 void vk_rec_frame_reset(u32 slot) {
-    g_frame_sets[slot] = 0;
+    atomic_store_explicit(&g_frame_sets[slot], 0, memory_order_relaxed);
     if (g_rec <= 0) return;
     *(u32*)rec_push(frame_reset_run, sizeof slot) = slot;
     rec_commit();
 }
-u32 vk_rec_frame_sets(u32 slot) { return g_frame_sets[slot]; }
+u32 vk_rec_frame_sets(u32 slot) { return atomic_load_explicit(&g_frame_sets[slot], memory_order_relaxed); }
 
 static u64 write_info_size(const VkWriteDescriptorSet* w) {
     switch (w->descriptorType) {
@@ -2181,6 +2398,7 @@ static void new_set_run(const void* p) {
     }
 }
 VkDescriptorSet vk_rec_new_set(VkDescriptorSetLayout layout, u32 n, const VkWriteDescriptorSet* w) {
+    vk_shared_note(18);
     u64 size = REC_AL(sizeof(NewSetArgs)) + REC_AL(n * sizeof *w);
     int chained = 0;
     /* a slot's pools are reset when its frame starts, in the first vk_cmd (frame_recycle): before the frame's first
@@ -2191,20 +2409,25 @@ VkDescriptorSet vk_rec_new_set(VkDescriptorSetLayout layout, u32 n, const VkWrit
         size += REC_AL(write_info_size(&w[i]));
         chained |= w[i].pNext != NULL;
     }
-    if (g_rec <= 0 || chained) { /* allocated and written here, from the frame's own pools */
+    if (g_rec <= 0 || chained) { /* allocated and written here, from the frame's own pools, which both threads share */
+        vk_share_lock();
         VkDescriptorSet set = vk_desc_alloc(layout);
         VkWriteDescriptorSet c[SNX_VKB_END];
-        if (!set || n > SNX_VKB_END) return VK_NULL_HANDLE;
+        if (!set || n > SNX_VKB_END) {
+            vk_share_unlock();
+            return VK_NULL_HANDLE;
+        }
         memcpy(c, w, n * sizeof *w);
         for (u32 i = 0; i < n; i++) c[i].dstSet = set;
         vk_rec_sync();
         if (n) vkUpdateDescriptorSets(g_vk.dev, n, c, 0, NULL);
+        vk_share_unlock();
         return set;
     }
     NewSetArgs* x = rec_push(new_set_run, size);
     VkWriteDescriptorSet* c = (VkWriteDescriptorSet*)((u8*)x + REC_AL(sizeof *x));
     u8* info = (u8*)c + REC_AL(n * sizeof *c);
-    u32 id = g_rset_next++ & (REC_SETS - 1);
+    u32 id = atomic_fetch_add_explicit(&g_rset_next, 1, memory_order_relaxed) & (REC_SETS - 1);
     *x = (NewSetArgs){n, slot, id, layout};
     memcpy(c, w, n * sizeof *w);
     for (u32 i = 0; i < n; i++) {
@@ -2212,7 +2435,7 @@ VkDescriptorSet vk_rec_new_set(VkDescriptorSetLayout layout, u32 n, const VkWrit
         memcpy(info, write_info(&w[i]), s);
         info += REC_AL(s);
     }
-    g_frame_sets[slot]++;
+    atomic_fetch_add_explicit(&g_frame_sets[slot], 1, memory_order_relaxed);
     rec_commit();
     return (VkDescriptorSet)(uintptr_t)(REC_STANDIN | id);
 }

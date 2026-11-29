@@ -1551,9 +1551,9 @@ void plat_vm_decommit(u8* p, u64 size) {
 #endif
     wp_let(p, size, 0, 1);
 }
-int plat_vm_share(u8* p, int fd, u64 size) {
+int plat_vm_share(u8* p, int fd, u64 off, u64 size) {
 #if defined(__linux__)
-    u8* view = (u8*)mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    u8* view = (u8*)mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)off);
     int r = 0;
     if (view == (u8*)MAP_FAILED) return -1;
     /* frozen, the range is mapped read only until plat_thaw and keeps what the written-page tracking says of it
@@ -1564,7 +1564,7 @@ int plat_vm_share(u8* p, int fd, u64 size) {
     memcpy(view, p, (size_t)size);
     wp_hold(p, size, WP_MAPPED);
     if (mmap(p, (size_t)size, (frozen ? PROT_READ : PROT_READ | PROT_WRITE) | g_vm_exec, MAP_SHARED | MAP_FIXED, fd,
-             0) == MAP_FAILED) {
+             (off_t)off) == MAP_FAILED) {
         /* a failed MAP_FIXED may have taken p's pages with it: fresh ones with the copy */
         r = mmap(p, (size_t)size, PROT_READ | PROT_WRITE | g_vm_exec, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) ==
                     MAP_FAILED
@@ -1582,7 +1582,7 @@ int plat_vm_share(u8* p, int fd, u64 size) {
     ww_kept(&kept, p, size, !r);
     return r;
 #else
-    (void)p, (void)fd, (void)size;
+    (void)p, (void)fd, (void)off, (void)size;
     errno = ENOSYS;
     return -1;
 #endif
@@ -1737,7 +1737,10 @@ static int udmabuf_dev(void) {
 u64 plat_dmabuf_limit(void) {
 #if SNX_UDMABUF
     if (udmabuf_dev() < 0) return 0;
-    /* the module's size_limit_mb, which root sets: 64 on SteamOS's kernel, larger upstream. Unread, the old default */
+    /* the module's size_limit_mb, which root sets: 64 on SteamOS's kernel, larger upstream, and INT_MAX (no limit) on
+       some. Unread, the old default. Any value whose bytes a u64 holds is taken: the INT_MAX of no limit was refused
+       as garbage, and one desktop's regions stayed at 64 MiB, so a 15 MiB storage buffer beside imports a 100 MiB
+       region would have held was copied on the CPU twice a frame (32 MiB, 1.7 ms of the renderer thread) */
     u64 mb = 64;
     int f = open("/sys/module/udmabuf/parameters/size_limit_mb", O_RDONLY | O_CLOEXEC);
     if (f >= 0) {
@@ -1748,7 +1751,7 @@ u64 plat_dmabuf_limit(void) {
             buf[n] = 0;
             char* end;
             unsigned long long v = strtoull(buf, &end, 10);
-            if (end != buf && v > 0 && v < (1ull << 30)) mb = v;
+            if (end != buf && v > 0 && v < (1ull << 43)) mb = v;
         }
     }
     return mb << 20;
@@ -1773,6 +1776,34 @@ int plat_gpu_buffer_dmabuf(int fd, u64 size) {
 #else
     (void)fd;
     (void)size;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+int plat_gpu_buffer_dmabuf_parts(const PlatDmaPart* parts, u32 n) {
+#if SNX_UDMABUF
+    int dev = udmabuf_dev();
+    if (dev < 0) {
+        errno = ENODEV;
+        return -1;
+    }
+    if (!n) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct udmabuf_create_list* l = malloc(sizeof *l + sizeof l->list[0] * n);
+    if (!l) return -1;
+    l->flags = UDMABUF_FLAGS_CLOEXEC;
+    l->count = n;
+    for (u32 i = 0; i < n; i++)
+        l->list[i] = (struct udmabuf_create_item){.memfd = (__u32)parts[i].fd, .offset = parts[i].off, .size = parts[i].size};
+    const int r = ioctl(dev, UDMABUF_CREATE_LIST, l);
+    const int e = errno;
+    free(l);
+    errno = e;
+    return r;
+#else
+    (void)parts, (void)n;
     errno = ENOSYS;
     return -1;
 #endif
@@ -1888,17 +1919,22 @@ int plat_vm_foreign(u64 lo, u64 hi, int (*own)(u64 a, u64 b), char* out, size_t 
 #if defined(__FreeBSD__) && defined(SPACECTL_DEALLOC) && defined(MFD_CLOEXEC)
 #define SNX_ALIAS_FREEBSD 1
 #endif
-static int g_alias = -1;
+static int g_alias = -1, g_alias_sealed;
 static u64 g_alias_size;
+int plat_alias_fd(void) { return g_alias_sealed ? g_alias : -1; }
 
 int plat_alias_init(u64 size) {
 #if defined(__linux__) && defined(SYS_memfd_create) && defined(FALLOC_FL_PUNCH_HOLE)
-    long fd = syscall(SYS_memfd_create, ALIAS_NAME, 1u /* MFD_CLOEXEC */);
+    /* sealable, so a dma-buf may take its pages (udmabuf wants F_SEAL_SHRINK and no F_SEAL_WRITE); punching a hole
+       is still allowed */
+    long fd = syscall(SYS_memfd_create, ALIAS_NAME, 1u /* MFD_CLOEXEC */ | 2u /* MFD_ALLOW_SEALING */);
+    if (fd < 0) fd = syscall(SYS_memfd_create, ALIAS_NAME, 1u /* MFD_CLOEXEC */);
     if (fd < 0) return -1;
     if (ftruncate((int)fd, (off_t)size)) {
         close((int)fd);
         return -1;
     }
+    g_alias_sealed = !fcntl((int)fd, F_ADD_SEALS, F_SEAL_SHRINK);
     g_alias = (int)fd; /* mem_init, before any other thread */
     g_alias_size = size;
     return 0;

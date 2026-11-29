@@ -409,9 +409,9 @@ static int check_vertex_input_layouts(void) {
         channel->r3d_dirty = ~0u;
         mx_draw_state_sync(channel);
         DrawCall call = {.topology = 4, .count = 3, .instances = 1};
-        u64 before = g_vk_drawn;
+        u64 before = vk_drawn();
         vk_render_draw(&channel->ds, &call, &channel->owner);
-        CHECK(g_vk_drawn == before + 1);
+        CHECK(vk_drawn() == before + 1);
     }
     vk_render_end();
     VkBuffer buffer;
@@ -513,8 +513,8 @@ static int check_vertex_input_file_key(void) {
     CHECK(!strcmp(with + gwith, without + gwithout));
     /* the records' version, the first word of the guest part: 7 since a PipeKey holds the fragment module's
        specialization constants. A file of 6 has pipelines whose alpha function and origin were pushed, in no key */
-    if (strncmp(with, "guest=7 ", 8)) fprintf(stderr, "file key: the guest part is %.*s, not guest=7\n", 8, with);
-    CHECK(!strncmp(with, "guest=7 ", 8) && !strncmp(without, "guest=7 ", 8));
+    if (strncmp(with, "guest=8 ", 8)) fprintf(stderr, "file key: the guest part is %.*s, not guest=8\n", 8, with);
+    CHECK(!strncmp(with, "guest=8 ", 8) && !strncmp(without, "guest=8 ", 8));
     printf("vertex input file key: with the layout dynamic %.*s\n", (int)gwith, with);
     printf("vertex input file key: with it in the key %.*s\n", (int)gwithout, without);
     return 0;

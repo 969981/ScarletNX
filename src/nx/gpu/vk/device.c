@@ -109,7 +109,115 @@ static void vk_took(void) {
         plat_wake_word(&g_vk_baton);
     }
 }
+/* The resolving thread runs under the renderer thread's hold, which that thread keeps while it waits (vk/prep.c):
+   its own takes of the lock nest in it. A take there means that its work needs the lock for itself, which it can't
+   have: the resolve fails, and the renderer thread does the draw's resolve again */
+static _Thread_local int t_vklent;
+void vk_lock_lend(int on) {
+    t_vklent = on;
+    t_vkdepth = on ? 2 : 0; /* never 1: what the outermost hold does at its end stays the renderer thread's */
+}
+/* The share lock (draw_batches=2, share_wrap.h): while a run is split, the renderer thread and the worker each take
+   it around each call into the other files of the renderer, which are written for one thread. Recursive on the
+   thread that holds it. While no run is split it does nothing: the renderer thread is alone */
+/* on lines of their own: each take reads g_vk_share_on, and g_share_taken moves between the cores */
+alignas(64) _Atomic int g_vk_share_on;
+static alignas(64) _Atomic int g_share_taken;
+static _Thread_local u32 t_share_depth, t_share_held;
+static _Thread_local u64 t_share_at; /* the counter when this thread took it */
+/* the counts of each side (0 the renderer thread, 1 the worker: vk_render_slot): takes, takes that waited, the ticks
+   waited and held, and for each wrapped function (share_wrap.h's number) its takes and ticks waited. Each side writes
+   only its own, on cache lines of its own, with a relaxed load and store and no locked add: a take must not move a
+   line of counts between the two cores, as it did when both sides added to one count. The log's thread reads them
+   and keeps what it read last, so nothing resets them under their writer */
+#define SHARE_FNS 256
+enum { SH_TAKES, SH_WAITED, SH_WAIT, SH_HOLD, SH_N };
+static struct {
+    alignas(64) _Atomic u64 c[SH_N];
+    _Atomic u64 fn[SHARE_FNS][2];
+} g_share_stats[2];
+static u64 g_share_read[2][SH_N], g_share_fn_read[SHARE_FNS][2]; /* the log's thread's */
+static _Thread_local u32 t_share_fn = SHARE_FNS; /* the function of the next take: none */
+static void share_add(_Atomic u64* c, u64 v) {
+    atomic_store_explicit(c, atomic_load_explicit(c, memory_order_relaxed) + v, memory_order_relaxed);
+}
+void vk_share_active(int on) { atomic_store_explicit(&g_vk_share_on, on, memory_order_seq_cst); }
+void vk_share_lock_at(u32 fn) {
+    t_share_fn = fn;
+    vk_share_lock();
+}
+void vk_share_fn_times(u32 fn, u64* takes, u64* wait) {
+    u64 now[2];
+    for (u32 k = 0; k < 2; k++)
+        now[k] = atomic_load_explicit(&g_share_stats[0].fn[fn][k], memory_order_relaxed) +
+                 atomic_load_explicit(&g_share_stats[1].fn[fn][k], memory_order_relaxed);
+    *takes = now[0] - g_share_fn_read[fn][0];
+    *wait = now[1] - g_share_fn_read[fn][1];
+    g_share_fn_read[fn][0] = now[0];
+    g_share_fn_read[fn][1] = now[1];
+}
+void vk_share_lock(void) {
+    if (t_share_depth++) { /* held already: a call inside a group isn't a take of its own */
+        t_share_fn = SHARE_FNS;
+        return;
+    }
+    if (!atomic_load_explicit(&g_vk_share_on, memory_order_acquire)) return;
+    /* the times only where draw_timing is on: two clock reads at each take were a cost of their own */
+    const int timed = g_settings.draw_timing;
+    const u64 t0 = timed ? __builtin_readcyclecounter() : 0;
+    int waited = 0;
+    while (atomic_exchange_explicit(&g_share_taken, 1, memory_order_acquire)) {
+        waited = 1;
+        while (atomic_load_explicit(&g_share_taken, memory_order_relaxed)) plat_spin_hint();
+    }
+    t_share_at = timed ? __builtin_readcyclecounter() : 0;
+    typeof(g_share_stats[0])* const st = &g_share_stats[vk_render_slot() != 0];
+    if (t_share_fn < SHARE_FNS) {
+        share_add(&st->fn[t_share_fn][0], 1);
+        share_add(&st->fn[t_share_fn][1], t_share_at - t0);
+        t_share_fn = SHARE_FNS;
+    }
+    share_add(&st->c[SH_TAKES], 1);
+    share_add(&st->c[SH_WAITED], (u64)waited);
+    share_add(&st->c[SH_WAIT], t_share_at - t0);
+    t_share_held = 1;
+}
+/* this thread's holds let go whole, while it waits for the other thread (vk_split_go_serial): the depth, for
+   vk_share_retake */
+u32 vk_share_release_all(void) {
+    const u32 depth = t_share_depth;
+    if (!depth) return 0;
+    t_share_depth = 1;
+    vk_share_unlock();
+    return depth;
+}
+void vk_share_retake(u32 depth) {
+    if (!depth) return;
+    vk_share_lock();
+    t_share_depth = depth;
+}
+void vk_share_unlock(void) {
+    if (--t_share_depth) return;
+    if (!t_share_held) return;
+    t_share_held = 0;
+    if (t_share_at)
+        share_add(&g_share_stats[vk_render_slot() != 0].c[SH_HOLD], __builtin_readcyclecounter() - t_share_at);
+    atomic_store_explicit(&g_share_taken, 0, memory_order_release);
+}
+void vk_share_times(u32 side, u64* takes, u64* waited, u64* wait, u64* hold) {
+    u64* const out[SH_N] = {takes, waited, wait, hold};
+    for (u32 k = 0; k < SH_N; k++) {
+        const u64 now = atomic_load_explicit(&g_share_stats[side].c[k], memory_order_relaxed);
+        *out[k] = now - g_share_read[side][k];
+        g_share_read[side][k] = now;
+    }
+}
 void vk_lock(void) {
+    if (t_vklent == 1) { /* 2: a batch worker's, which may take it (render.c's batches) */
+        gpu_spec_fail("vk_lock");
+        LOG_LIMIT(8, "vulkan: draw_prep: a resolve ahead took vk_lock from vk_lock%+lld\n",
+                  (long long)((intptr_t)(uintptr_t)__builtin_return_address(0) - (intptr_t)(uintptr_t)&vk_lock));
+    }
     if (!t_vkdepth++) {
         uintptr_t site = (uintptr_t)__builtin_return_address(0);
         int got = !atomic_load_explicit(&g_vk_baton, memory_order_acquire) && pm_trylock(&g_vklock);
@@ -690,98 +798,28 @@ static void mesh_choose(int has_ext, const VkPhysicalDeviceMeshShaderFeaturesEXT
         LOG("vulkan: mesh draws use VK_EXT_mesh_shader%s\n",
             g_vk.has_task ? " with task shaders" : ", without task shaders");
 }
-/* How the ASTC textures the GPU decodes are held, where it samples BCn but not ASTC (astc_mode, gpu/texture/astc_bc.h).
-   Auto follows the room of the heap images go to as the game runs
-   (vk_astc_auto_trimmed, vk_astc_auto_present); its line says the budget and the use it starts from. vk_mem_use's
-   budget is the one the caches keep within: the driver's, or vk_budget_mb where that is lower. Without
-   VK_EXT_memory_budget both numbers are devmem.c's own, the blocks it took for the use and 80% of the heap's size for
-   the budget, which see nothing other programs take: Auto follows those, and its line says so */
+/* How the ASTC textures the GPU decodes are held, where it samples BCn but not ASTC (astc_textures, gpu/texture/astc_bc.h):
+   said once as the device starts */
 static const char g_astc_exact[] = "decoded to RGBA8, exact, in four times BC7's memory",
-                  g_astc_bc7[] = "decoded to RGBA8 at once and encoded again as BC7 between frames, a quarter of "
-                                 "RGBA8's memory";
+                  g_astc_bc7[] =
+                      "shown at once decoded to RGBA8 and encoded again as BC7 between frames, the RGBA8 image "
+                      "freed then, a quarter of its memory";
 static void astc_choose(void) {
-    u64 usage = 0, budget = 0;
     if (g_vk.feat.textureCompressionASTC_LDR) return; /* sampled as the game's blocks */
-    if (g_settings.astc_mode == 1) {
-        LOG("vulkan: astc_mode=1 (Exact): ASTC textures are %s\n", g_astc_exact);
+    g_vk.astc_at_load = 0;
+    if (g_settings.astc_textures == 1) {
+        LOG("vulkan: astc_textures=1 (Exact): ASTC textures are %s\n", g_astc_exact);
         return;
     }
     if (!g_vk.feat.textureCompressionBC) return; /* RGBA8, which vk_blocks_say's line says */
-    /* An Ounce program's Auto was BC7 at load once, as feat/ounce held them. In one Ounce game's race on a GPU of 16
-       GB, BC7 at load made 54 slow frames where Exact made 7 (its encoder's pace waited for the GPU in the draws that
-       loaded them), and its caches evicted textures they took back within 60 presents about five times as often */
-    g_vk.astc_auto = (SnxAstcAuto){0, 0, 0};
-    g_vk.astc_at_load = g_settings.astc_mode == 3;
-    if (g_settings.astc_mode == 0) {
-        vk_mem_use(&usage, &budget);
-        LOG("vulkan: astc_mode=0 (Auto): ASTC textures that load are %s while heap %d has room, and BC7 from the first "
-            "trim of its caches, past %llu of the %llu MB budgeted, until the room under that is more than any "
-            "trim has left: %llu MB in use as the device starts%s\n",
-            g_astc_exact, vk_mem_heap(), (unsigned long long)(vk_mem_trim_start(budget) >> 20),
-            (unsigned long long)(budget >> 20), (unsigned long long)(usage >> 20),
-            g_vk.has_budget ? ""
-                            : "; the driver has no VK_EXT_memory_budget, so these are the renderer's own numbers, "
-                              "its memory blocks for the use and 80% of the heap's size for the budget, blind to what "
-                              "other programs take");
-    } else if (g_settings.astc_mode == 3)
-        LOG("vulkan: astc_mode=3 (BC7 at load): ASTC textures are encoded as BC7 as they load, a quarter of RGBA8's "
+    g_vk.astc_at_load = g_settings.astc_textures == 2;
+    if (g_vk.astc_at_load)
+        LOG("vulkan: astc_textures=2 (BC7 at load): ASTC textures are encoded as BC7 as they load, a quarter of RGBA8's "
             "memory\n");
     else
-        LOG("vulkan: astc_mode=2 (BC7): ASTC textures are %s\n", g_astc_bc7);
-}
-/* Auto follows the memory here: astc_mode 0, ASTC decoded where BC7 is sampled */
-static int astc_auto_follows(void) {
-    return g_settings.astc_mode == 0 && !g_vk.feat.textureCompressionASTC_LDR &&
-           g_vk.feat.textureCompressionBC;
-}
-/* the use and the budget of a switch's line: "U of B MB budgeted in use, R MB free", or past it */
-static void astc_room(char* out, size_t size, u64 usage, u64 budget) {
-    if (usage <= budget)
-        snprintf(out, size, "%llu of %llu MB budgeted in use, %llu MB free", (unsigned long long)(usage >> 20),
-                 (unsigned long long)(budget >> 20), (unsigned long long)((budget - usage) >> 20));
-    else
-        snprintf(out, size, "%llu MB in use, %llu MB past the %llu budgeted", (unsigned long long)(usage >> 20),
-                 (unsigned long long)((usage - budget) >> 20), (unsigned long long)(budget >> 20));
-}
-void vk_astc_auto_trimmed(u64 usage, u64 left, u64 budget, int force) {
-    char room[160];
-    const u64 mark = vk_mem_trim_start(budget);
-    if (!astc_auto_follows() || !snx_astc_auto_trimmed(&g_vk.astc_auto, left, mark)) return;
-    u32 held = 0;
-    u64 held_bytes = 0;
-    vk_tex_later_exact(&held, &held_bytes);
-    snx_astc_auto_converted(&g_vk.astc_auto, held_bytes);
-    astc_room(room, sizeof room, usage, budget);
-    LOG("vulkan: astc_mode=0 (Auto): ASTC textures are BC7 from now on, %s, and the %u held as RGBA8 (%llu MB) whose "
-        "memory is unchanged too, read again at their next use: heap %d has %s, %s the %llu MB where its caches' trim "
-        "starts%s\n",
-        g_astc_bc7, held, (unsigned long long)(held_bytes >> 20), vk_mem_heap(), room, usage > mark ? "past" : "under",
-        (unsigned long long)(mark >> 20), force ? ", and an image found no memory" : "");
-}
-void vk_astc_auto_present(void) {
-    char room[160];
-    u64 usage, budget;
-    if (!astc_auto_follows() || !g_vk.astc_auto.bc7) return;
-    vk_pipeline_bc7_cache();
-    vk_mem_use(&usage, &budget);
-    const u64 mark = vk_mem_trim_start(budget);
-    /* the band's rule first: the walk over the textures runs only where it would turn Exact */
-    if (usage >= mark || mark - usage <= g_vk.astc_auto.band) return;
-    const u64 held = vk_tex_astc_bc7_bytes();
-    if (!snx_astc_auto_room(&g_vk.astc_auto, usage, mark, held)) return;
-    astc_room(room, sizeof room, usage, budget);
-    LOG("vulkan: astc_mode=0 (Auto): ASTC textures that load from now on are Exact again: heap %d has %s, %llu MB "
-        "under the %llu MB where its caches' trim starts, more than the %llu MB the trims of this run left under it "
-        "at most and the %llu MB its ASTC textures held as BC7 would take more as RGBA8\n",
-        vk_mem_heap(), room, (unsigned long long)((mark - usage) >> 20), (unsigned long long)(mark >> 20),
-        (unsigned long long)(g_vk.astc_auto.band >> 20), (unsigned long long)((held * 3) >> 20));
-}
-void vk_astc_auto_say(void) {
-    if (!astc_auto_follows()) return;
-    LOG("vulkan: astc_mode=0 (Auto): ASTC textures that load now are %s, after %llu switches; the trims left at most "
-        "%llu MB under where they start\n",
-        g_vk.astc_auto.bc7 ? "BC7" : "Exact", (unsigned long long)g_vk.astc_auto.switches,
-        (unsigned long long)(g_vk.astc_auto.band >> 20));
+        LOG("vulkan: astc_textures=0 (Approximate): ASTC textures are %s; those whose blocks hold luminance alone are BC4, "
+            "luminance and alpha BC5, opaque colour on one line a 4x4 block BC1\n",
+            g_astc_bc7);
 }
 
 /* a line of the extension bans (extension_bans.h) for the log */
@@ -1002,7 +1040,7 @@ static bool choose_device(SnxVkChoice* c, void* user) {
     WANT(alphaToOne); /* multisampled draws asking for it (pipeline.c) */
     /* BCn, ASTC and ETC2 sampled as they are where the settings ask for it and the device has them, else decoded on
        the GPU as they are uploaded, BCn encoded again as ETC2 where the device samples that; ASTC decoded is encoded
-       again as BC7 where the GPU samples BCn, unless astc_mode asks for exact RGBA8 (astc_choose says which, once the
+       again as BC7 where the GPU samples BCn, unless astc_textures asks for exact RGBA8 (astc_choose says which, once the
        budget is known, and vk_blocks_say how each family is held). With exact RGBA8 only a texture with holes in its
        mapping is BC7 (texture.c). Thus BCn always where the device has it, which native_bc decides the sampling of */
     vk_blocks_want(&have, want);

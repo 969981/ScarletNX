@@ -200,9 +200,12 @@ static void ended_unlink(u32 r) {
     link_out(g_rows.ended, &g_rows.ended_list, r);
     g_rows.ended_by[r] = 0;
 }
+static void surf_sys_touch(Surf* s);
 void vk_surf_touch(Surf* s) {
+    vk_shared_note(1);
     u32 r = s->row;
     if (r) ended_unlink(r); /* used: the game has an object there again */
+    if (s->demoted) surf_sys_touch(s);
     if (s->last_used == g_vk_present) return;
     s->last_used = g_vk_present;
     if (!r || !g_rows.list[r]) return;
@@ -212,6 +215,7 @@ void vk_surf_touch(Surf* s) {
     lru_link(r, kind);
 }
 static int lossless(const Surf* s);
+static u64 rt_copies_let_go(Surf* s, u32 before, u64 want);
 /* s's pixels can be had again now (written back, loaded, or left undefined) and are taken out of the aged list, else
    a lossless eviction wouldn't find it and the idle one would keep it for five minutes. Into its first list in order
    of last use: near the old end, as everything there was used after everything aged, past only the others relisted */
@@ -238,6 +242,60 @@ void vk_surf_stats(int kind, u32* count, u64* bytes, u32* parked) {
     *bytes = g_held[kind].bytes;
     *parked = kind == VK_LRU_RT ? g_parked : 0;
 }
+int vk_surf_census_kind(const Surf* s) {
+    if (s->is_rt) return VK_CENSUS_RT;
+    const VkFormat f = s->f.vk;
+    const int bc = f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_BC7_SRGB_BLOCK;
+    if (s->f.conv == VKC_ASTC)
+        return !bc                                                               ? VK_CENSUS_ASTC_DECODED
+               : f == VK_FORMAT_BC7_UNORM_BLOCK || f == VK_FORMAT_BC7_SRGB_BLOCK ? VK_CENSUS_ASTC_BC7
+                                                                                 : VK_CENSUS_ASTC_BCN;
+    if (f >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK) return VK_CENSUS_ASTC;
+    if (s->f.conv != VKC_NONE) return VK_CENSUS_DECODED;
+    return bc ? VK_CENSUS_BC : VK_CENSUS_PLAIN;
+}
+const char* vk_surf_census_name(int kind) {
+    static const char* const names[VK_CENSUS_KINDS] = {"ASTC decoded",           "ASTC as BC7",
+                                                       "ASTC as BC1/BC4/BC5",    "ASTC as it is",
+                                                       "BC1 to BC7 as they are", "other formats converted",
+                                                       "uncompressed",           "render targets"};
+    return kind >= 0 && kind < VK_CENSUS_KINDS ? names[kind] : "?";
+}
+static void census_one(void* ctx, const Surf* s) {
+    VkSurfCensus* c = ctx;
+    const int k = vk_surf_census_kind(s);
+    c->n[k]++;
+    c->bytes[k] += s->bytes;
+    if (s->demoted) c->sys[k] += s->sys_bytes;
+}
+void vk_surf_census(VkSurfCensus* c) {
+    *c = (VkSurfCensus){0};
+    vk_surf_each(VK_LRU_TEX, census_one, c);
+    vk_surf_each(VK_LRU_RT, census_one, c);
+}
+int vk_surf_census_log(const char* when) {
+    /* g_rows is owned by vk_lock (and split runs share it under vk_share_lock): skip rather than race or deadlock when
+       another thread logs a lost device */
+    if (!vk_lock_held() || vk_share_on()) return 0;
+    VkSurfCensus census;
+    vk_surf_census(&census);
+    char kinds[1024];
+    u32 at = 0;
+    for (int k = 0; k < VK_CENSUS_KINDS && at < sizeof kinds; k++)
+        if (census.n[k])
+            at += (u32)snprintf(kinds + at, sizeof kinds - at, "%s%s %u, %llu MB (%llu MB in system memory)",
+                                at ? "; " : "", vk_surf_census_name(k), census.n[k],
+                                (unsigned long long)(census.bytes[k] >> 20), (unsigned long long)(census.sys[k] >> 20));
+    if (at) LOG("vulkan: the caches' textures and render targets by what their images hold (%s): %s\n", when, kinds);
+    return at != 0;
+}
+/* the census once when an allocation finds no memory, at most every VK_CENSUS_SHORT_PRESENTS presents, whatever
+   vram_by_format says: what filled the memory is in the log where it ran out, and normal frames pay nothing */
+#define VK_CENSUS_SHORT_PRESENTS 600u
+static struct {
+    u32 at;
+    int said;
+} g_census_short;
 void vk_surf_each(int kind, void (*fn)(void* ctx, const Surf* s), void* ctx) {
     for (int list = kind; list <= kind + LRU_AGED; list += LRU_AGED)
         for (u32 r = g_rows.lists[list].head; r; r = g_rows.lru[r].next) fn(ctx, g_rows.surf[r]);
@@ -248,12 +306,12 @@ void vk_surf_textures(void (*fn)(Surf* t, void* ctx), void* ctx) {
 }
 static _Thread_local int g_rt_flushing;
 _Atomic u32 g_vk_surf_epoch;
-static u32 g_surf_bucket_epoch[SURFH];
-u32 vk_surf_epoch_at(u64 gva) { return g_surf_bucket_epoch[hkey(gva)]; }
+static _Atomic u32 g_surf_bucket_epoch[SURFH]; /* atomic: a split run's worker reads it with no lock */
+u32 vk_surf_epoch_at(u64 gva) { return atomic_load_explicit(&g_surf_bucket_epoch[hkey(gva)], memory_order_relaxed); }
 /* a change of the surface table at gva: of its own bucket (a parked target's high bit leaves it in the same one) */
 static void surf_changed(u64 gva) {
     atomic_fetch_add_explicit(&g_vk_surf_epoch, 1, memory_order_relaxed);
-    g_surf_bucket_epoch[hkey(gva)]++;
+    atomic_fetch_add_explicit(&g_surf_bucket_epoch[hkey(gva)], 1, memory_order_relaxed);
     /* item 7b's events: a surface made or freed changes no texel, its draws do (vk_rt_drawn), so its first byte alone */
     if (g_settings.texture_events_shadow && !(gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, gva, 1);
 }
@@ -438,11 +496,148 @@ void vk_surf_batch_end(void) {
     surf_batch_flush();
     g_surf_batch.on = 0;
 }
+/* The surfaces' state as a worker sees it while it records a batch into its list (parallel draw batches,
+   docs/dev/parallel-draw-batches.md): vk_surf_use there changes this view, ends the pass itself where it predicts a
+   barrier, and defers the real use to the splice (surf_use_splice), where the barrier comes from the real state. The
+   readers of a surface's layout ask vk_surf_layout. A surface in the view is never made over, loaded again or freed
+   before the list's calls ran: vk_surf_before_reset puts the list into the ring first */
+#define SURF_VIEWS 256
+/* one for each draw slot (vk_render_slot), not thread-local: each thread's storage holds every thread-local of the
+   program, at most 16 KiB (the runtime_tls test), and only the threads that set up draws use the views */
+static struct {
+    u32 n;
+    struct {
+        const Surf* s;
+        VkImageLayout layout;
+        VkPipelineStageFlags2 stage;
+        VkAccessFlags2 access;
+    } v[SURF_VIEWS];
+} g_sv[VK_RC_SLOTS];
+#define t_sv (g_sv[vk_render_slot()])
+static int sv_find(const Surf* s) {
+    for (u32 i = 0; i < t_sv.n; i++)
+        if (t_sv.v[i].s == s) return (int)i;
+    return -1;
+}
+VkImageLayout vk_surf_layout(const Surf* s) {
+    const int i = t_sv.n ? sv_find(s) : -1;
+    if (i >= 0) return t_sv.v[i].layout;
+    /* the renderer thread changes a surface's layout, under the share lock while a run is split (draw_batches=2):
+       a worker's uses go to the splice, and a worker that would load, move or free a surface stops the run. So the
+       renderer thread reads it with no lock, and a worker with the lock */
+    if (!vk_rec_listing()) return s->layout;
+    vk_share_lock();
+    const VkImageLayout layout = s->layout;
+    vk_share_unlock();
+    return layout;
+}
+void vk_surf_view_reset(void) { t_sv.n = 0; }
+void vk_surf_before_reset(const Surf* s) {
+    /* a hosted target's uses are in its host's view (vk_surf_use), and its deferred uses name the target: freed or
+       made over, its own and its host's go first */
+    if (!t_sv.n || (sv_find(s) < 0 && (!s->host || sv_find(s->host) < 0))) return;
+    vk_rec_list_flush(); /* the deferred uses of s run now, in their order */
+    t_sv.n = 0;
+}
+static int surf_access_writes(VkAccessFlags2 a) {
+    return (a & (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) != 0;
+}
+typedef struct {
+    Surf* s;
+    VkImageLayout layout;
+    VkPipelineStageFlags2 stage;
+    VkAccessFlags2 access;
+    int barrier; /* the worker's prediction: it ended the pass for a barrier here */
+    /* the use was the uploads' command buffer's, not the frame's: it goes there, in its order with the uploads' copies.
+       In the frame's, after them, the copy into an image made in a split ran on it in UNDEFINED, and its draws sampled
+       an image with no texels */
+    int upload;
+} SurfUse;
+static u64 g_surf_mispredicted;
+static void surf_use_now(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineStageFlags2 stage,
+                         VkAccessFlags2 access, int pass_ends);
+/* the real use, at the splice: the pass already ended in the list where the worker predicted a barrier */
+static void surf_use_splice(const void* arg) {
+    SurfUse u;
+    memcpy(&u, arg, sizeof u);
+    const Surf* v = u.s->host ? u.s->host : u.s; /* a hosted target's state is its host's */
+    const int wrote = surf_access_writes(v->access), writes = surf_access_writes(u.access);
+    const int barrier = !(v->layout == u.layout && !writes && !wrote) || (u.stage & ~v->stage);
+    if (barrier != u.barrier && !g_surf_mispredicted++)
+        WARN("vulkan: draw_batches: a deferred surface use needed %s barrier than the worker predicted\n",
+             barrier ? "a" : "no");
+    surf_use_now(u.upload ? vk_cmd_upload(1) : vk_cmd(), u.s, u.layout, u.stage, u.access, 0);
+}
 void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineStageFlags2 stage,
                  VkAccessFlags2 access) {
+    vk_shared_note(0);
+    if (vk_rec_listing() && !vk_rec_list_names_cb(cb)) {
+        /* a command buffer the list doesn't take (the compute queue's ASTC uploads, made and submitted at once): the
+           use now, before the commands that follow it there, and the worker's view of the image takes it. Deferred to
+           the splice, it came after the copy it was for, which wrote an image in UNDEFINED */
+        vk_share_lock();
+        surf_use_now(cb, s, layout, stage, access, 0);
+        const Surf* v = s->host ? s->host : s;
+        const int i = sv_find(v);
+        if (i >= 0) {
+            t_sv.v[i].layout = v->layout;
+            t_sv.v[i].stage = v->stage;
+            t_sv.v[i].access = v->access;
+        }
+        vk_share_unlock();
+        return;
+    }
+    if (vk_rec_listing()) {
+        /* the same rule as surf_use_now, on the worker's view */
+        if (g_vk.has_unified_layouts && layout == VK_IMAGE_LAYOUT_GENERAL && !surf_access_writes(access)) {
+            stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            access = VK_ACCESS_2_MEMORY_READ_BIT;
+        }
+        /* the share lock (draw_batches=2) only for the first look at s: the rest is this thread's view. A hosted
+           target's view is its host's, whose image its uses share (docs/dev/one-image.md): the splice sends the use
+           there */
+        Surf* v = s->host ? s->host : s;
+        int i = sv_find(v);
+        if (i < 0) {
+            if (t_sv.n == SURF_VIEWS) { /* the view is full: the list's uses go first, the view starts again */
+                vk_rec_list_flush();
+                t_sv.n = 0;
+            }
+            i = (int)t_sv.n++;
+            t_sv.v[i].s = v;
+            vk_share_lock();
+            t_sv.v[i].layout = v->layout;
+            t_sv.v[i].stage = v->stage;
+            t_sv.v[i].access = v->access;
+            vk_share_unlock();
+        }
+        const int same = t_sv.v[i].layout == layout && !surf_access_writes(access) &&
+                         !surf_access_writes(t_sv.v[i].access);
+        const int barrier = !same || (stage & ~t_sv.v[i].stage);
+        if (same) {
+            t_sv.v[i].stage |= stage;
+            t_sv.v[i].access |= access;
+        } else {
+            t_sv.v[i].layout = layout;
+            t_sv.v[i].stage = stage;
+            t_sv.v[i].access = access;
+        }
+        if (barrier) vk_render_end(); /* no barriers on images inside a rendering pass: ended here, in the list */
+        const SurfUse u = {s, layout, stage, access, barrier, cb != vk_cmd()};
+        vk_rec_defer(surf_use_splice, &u, sizeof u);
+        return;
+    }
+    vk_share_lock();
+    surf_use_now(cb, s, layout, stage, access, 1);
+    vk_share_unlock();
+}
+static void surf_use_now(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineStageFlags2 stage,
+                         VkAccessFlags2 access, int pass_ends) {
     if (s->host) { /* a hosted target's use is its host's image's, whose state orders every write to it */
         Surf* h = s->host;
-        vk_surf_use(cb, h, layout, stage, access);
+        surf_use_now(cb, h, layout, stage, access, pass_ends);
         s->layout = h->layout;
         s->stage = h->stage;
         s->access = h->access;
@@ -467,7 +662,7 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
            the last write visible didn't name (a copy after a blit read it): a barrier from the earlier readers
            extends that visibility to it */
         if (stage & ~s->stage) {
-            vk_render_end();
+            if (pass_ends) vk_render_end();
             surf_barrier(cb, s, s->stage ? s->stage : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
                        layout, stage, access, layout);
         }
@@ -475,7 +670,7 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
         s->access |= access;
         return;
     }
-    vk_render_end(); /* no barriers on images inside a rendering pass */
+    if (pass_ends) vk_render_end(); /* no barriers on images inside a rendering pass */
     /* a reader barrier after a write: one a written-list barrier covers, or the next pass's batch would (step 6 of
        docs/dev/draw-cost.md, item 7, takes these away) */
     if (written_on() && !writes && s->layout == layout && layout == VK_IMAGE_LAYOUT_GENERAL) {
@@ -696,7 +891,7 @@ static void surf_views_go(Surf* s) {
     vk_defer_image(VK_NULL_HANDLE, 0, s->att, s->att_linear);
     s->att = s->att_linear = VK_NULL_HANDLE;
 }
-static void rt_sys_left(Surf* s);
+static void surf_sys_left(Surf* s);
 static u64 g_rt_hosted, g_rt_unhosted; /* targets made views of a texture, and given images of their own again */
 /* set while a hosted surface gets an image of its own (vk_rt_own_): vk_cache_image_create makes no room for it then.
    A trim, or the shed and trim after no memory, can evict the host whose image the surface copies from, and the
@@ -706,12 +901,14 @@ static u64 g_rt_hosted, g_rt_unhosted; /* targets made views of a texture, and g
 static int g_rt_owning;
 void vk_rt_host(Surf* s, Surf* t, u32 level, u32 layer) {
     if (s->host || t->is_rt || s->hosted) return;
+    vk_surf_before_reset(s); /* a worker's deferred uses of its own image first */
+    vk_surf_before_reset(t);
     /* its own image and its views go once the frames that use them are done */
     surf_views_go(s);
     vk_defer_image(s->img, s->mem, VK_NULL_HANDLE, VK_NULL_HANDLE);
     vk_defer_bytes(s->bytes);
     vk_surf_bytes(s, 0);
-    if (s->is_rt) rt_sys_left(s);
+    if (s->demoted) surf_sys_left(s);
     s->img = t->img;
     s->mem = 0;
     s->movable = 0;
@@ -733,6 +930,8 @@ void vk_rt_host(Surf* s, Surf* t, u32 level, u32 layer) {
 }
 void vk_tex_join(Surf* a, Surf* t, u32 level, u32 layer) {
     if (a->host || a->is_rt || t->is_rt || t->host || a == t) return;
+    vk_surf_before_reset(a); /* a worker's deferred uses of the two images, and of a's targets, first */
+    vk_surf_before_reset(t);
     /* a's pixels into its place in t, once: what a loaded and what its targets drew in it */
     vk_render_end();
     VkCommandBuffer cb = vk_cmd();
@@ -768,6 +967,7 @@ void vk_tex_join(Surf* a, Surf* t, u32 level, u32 layer) {
 int vk_rt_own_(Surf* s, const char* why) {
     Surf* t = s->host;
     if (!t) return 1;
+    vk_surf_before_reset(s); /* a worker's deferred uses of its host's image first */
     LOG_LIMIT(24, "vulkan: the %ux%u %s at %llx, a view of the %ux%ux%u texture at %llx, gets an image of its own again "
                   "for %s\n",
               s->w, s->h, s->is_rt ? "render target" : "storage surface", (unsigned long long)s->gva, t->w, t->h,
@@ -841,6 +1041,7 @@ void vk_rt_host_counts(u64* hosted, u64* unhosted) {
 /* s's image made again where want places it and copied there on cb, as vk_rt_move says; the attachment view made
    again, and the owner set where the memory is the GPU's own (DM_DEVICE), which blocks are emptied of */
 static int rt_move(VkCommandBuffer cb, Surf* s, const DevMemWant* want, u64* bytes) {
+    vk_surf_before_reset(s);
     if (s->host) return -1; /* its image is its host's, a texture's */
     if (vk_gfx_image_holds(s)) return -1; /* a storage result of it still lands in memory from its image */
     VkImageCreateInfo ii;
@@ -915,10 +1116,67 @@ int vk_rt_move(VkCommandBuffer cb, Surf* s, u64* bytes) {
 static struct {
     u64 out, back;        /* targets moved into system memory, and back, so far */
     u64 n, bytes;         /* those there now, and their bytes */
+    u64 tex_n;            /* textures in system memory now */
     u64 lost, lost_bytes; /* targets that went with pixels memory lacks, so far */
     u64 kept, reloads;    /* targets set aside so far (rt_aside), and those loaded again at their next use */
-    u32 heap;             /* the heap they went to, plus one: 0 before the first */
+    u64 press_usage;      /* system heap's usage when pressure last evicted: a climb bypasses the wait */
+    u32 press_at;         /* the present pressure last evicted (+1: 0 is none) */
+    u32 heap;             /* the heap demoted surfaces went to, plus one: 0 before the first */
+    /* PCIe read-bandwidth tracking of demoted surfaces (textures + render targets) */
+    u32 bw_present;       /* the present bw_frame_* counts */
+    u64 bw_frame_bytes;   /* unique bytes of demoted surfaces touched in bw_present */
+    u64 bw_frame_touches; /* total touches of demoted surfaces in bw_present */
+    u32 bw_win_frames;    /* presents with at least one demoted-surface touch since the last 600-present report */
+    u64 bw_win_bytes;     /* sum of per-present unique bytes touched since the last report */
+    u64 bw_win_touches;   /* total touches since the last report */
+    u64 bw_win_peak;      /* peak single-present unique bytes touched since the last report */
+    u64 bw_promotes;      /* promotions made under PCIe read-bandwidth pressure since the last report */
+    u64 bw_bucket_touches[VK_BUS_BUCKETS];
+    u64 bw_bucket_bytes[VK_BUS_BUCKETS];
 } g_rt_sys;
+static u64 trim_head(u64 budget);
+static void surf_sys_touch(Surf* s) {
+    if (g_rt_sys.bw_present != g_vk_present) {
+        if (g_rt_sys.bw_frame_bytes > g_rt_sys.bw_win_peak) g_rt_sys.bw_win_peak = g_rt_sys.bw_frame_bytes;
+        g_rt_sys.bw_frame_bytes = 0;
+        g_rt_sys.bw_frame_touches = 0;
+        g_rt_sys.bw_present = g_vk_present;
+        g_rt_sys.bw_win_frames++;
+    }
+    const u32 b = vk_bus_bucket(s->sys_bytes);
+    if (s->sys_read_at != g_vk_present) {
+        s->sys_read_at = g_vk_present;
+        s->sys_reads = 1;
+        g_rt_sys.bw_frame_bytes += s->sys_bytes;
+        g_rt_sys.bw_win_bytes += s->sys_bytes;
+        g_rt_sys.bw_bucket_bytes[b] += s->sys_bytes;
+    } else
+        s->sys_reads++;
+    g_rt_sys.bw_frame_touches++;
+    g_rt_sys.bw_win_touches++;
+    g_rt_sys.bw_bucket_touches[b]++;
+}
+static u64 sys_bw_now(void) { return g_rt_sys.bw_present == g_vk_present ? g_rt_sys.bw_frame_bytes : 0; }
+void vk_sys_bw_stats(VkSysBwStats* st) {
+    u64 peak = g_rt_sys.bw_win_peak;
+    if (g_rt_sys.bw_frame_bytes > peak) peak = g_rt_sys.bw_frame_bytes;
+    *st = (VkSysBwStats){.frames = g_rt_sys.bw_win_frames,
+                         .touches = g_rt_sys.bw_win_touches,
+                         .unique_bytes = g_rt_sys.bw_win_bytes,
+                         .peak_bytes = peak,
+                         .bw_promotes = g_rt_sys.bw_promotes};
+    for (u32 i = 0; i < VK_BUS_BUCKETS; i++) {
+        st->bucket_touches[i] = g_rt_sys.bw_bucket_touches[i];
+        st->bucket_unique_bytes[i] = g_rt_sys.bw_bucket_bytes[i];
+        g_rt_sys.bw_bucket_touches[i] = 0;
+        g_rt_sys.bw_bucket_bytes[i] = 0;
+    }
+    g_rt_sys.bw_win_frames = 0;
+    g_rt_sys.bw_win_bytes = 0;
+    g_rt_sys.bw_win_touches = 0;
+    g_rt_sys.bw_win_peak = 0;
+    g_rt_sys.bw_promotes = 0;
+}
 void vk_rt_sys_stats(VkRtSysStats* st) {
     *st = (VkRtSysStats){.out = g_rt_sys.out,
                          .back = g_rt_sys.back,
@@ -928,6 +1186,21 @@ void vk_rt_sys_stats(VkRtSysStats* st) {
                          .lost_bytes = g_rt_sys.lost_bytes,
                          .kept = g_rt_sys.kept,
                          .reloads = g_rt_sys.reloads};
+}
+/* Whether demoting `bytes` into the system heap stays under its budget less trim_head */
+static int sys_heap_room(u64 bytes) {
+    if (!g_rt_sys.heap) return 1;
+    DevMemBudget heaps[VK_MAX_MEMORY_HEAPS];
+    vk_devmem_budgets(heaps);
+    const DevMemBudget* sys = &heaps[g_rt_sys.heap - 1];
+    const u64 cap = sys->budget > trim_head(sys->budget) ? sys->budget - trim_head(sys->budget) : 0;
+    return !sys->budget || (sys->usage < cap && bytes <= cap - sys->usage);
+}
+static void sys_heap_note(DevMem mem) {
+    if (g_rt_sys.heap || !mem) return;
+    DevMemInfo info;
+    vk_devmem_info(mem, &info);
+    g_rt_sys.heap = vk_devmem_props()->memoryTypes[info.type].heapIndex + 1;
 }
 /* s's image moved into system memory (the frame's command buffer: a rendering pass open ends): the bytes of the GPU's
    memory it lets go, or 0, with why in *no */
@@ -940,8 +1213,12 @@ static u64 rt_demote(Surf* s, const char** no) {
         *no = "its image is in pieces";
         return 0;
     }
-    const DevMemWant want = {.at = DM_SYSTEM, .image = 1};
     const u64 was = s->bytes;
+    if (!sys_heap_room(was)) {
+        *no = "the system memory heap is near its budget";
+        return 0;
+    }
+    const DevMemWant want = {.at = DM_SYSTEM, .image = 1};
     u64 bytes;
     vk_render_end();
     const int moved = rt_move(vk_cmd(), s, &want, &bytes);
@@ -949,9 +1226,7 @@ static u64 rt_demote(Surf* s, const char** no) {
         *no = moved < 0 ? "a storage result of it still lands" : "no system memory took its image";
         return 0;
     }
-    DevMemInfo info;
-    vk_devmem_info(s->mem, &info);
-    g_rt_sys.heap = vk_devmem_props()->memoryTypes[info.type].heapIndex + 1;
+    sys_heap_note(s->mem);
     vk_surf_bytes(s, 0); /* none of the GPU's memory: the budget's bytes are those */
     s->demoted = 1;
     s->sys_bytes = bytes;
@@ -960,13 +1235,32 @@ static u64 rt_demote(Surf* s, const char** no) {
     g_rt_sys.bytes += bytes;
     return was;
 }
+static u64 tex_demote_one(Surf* t) {
+    if (!sys_heap_room(t->bytes)) return 0;
+    const u64 moved = vk_tex_demote(t);
+    if (!moved) return 0;
+    sys_heap_note(t->mem);
+    g_rt_sys.tex_n++;
+    return moved;
+}
 /* s out of system memory: moved back, or freed */
-static void rt_sys_left(Surf* s) {
-    if (!s->is_rt || !s->demoted) return;
-    s->demoted = 0;
-    g_rt_sys.n--;
-    g_rt_sys.bytes -= s->sys_bytes;
-    s->sys_bytes = 0;
+static void surf_sys_left(Surf* s) {
+    if (!s->demoted) return;
+    if (s->is_rt) {
+        s->demoted = 0;
+        g_rt_sys.n--;
+        g_rt_sys.bytes -= s->sys_bytes;
+        s->sys_bytes = 0;
+        s->sys_reads = 0;
+        s->sys_read_at = 0;
+    } else {
+        if (g_rt_sys.tex_n) g_rt_sys.tex_n--;
+        vk_tex_sys_left(s);
+    }
+    if (!g_rt_sys.n && !g_rt_sys.tex_n) {
+        g_rt_sys.press_at = 0;
+        g_rt_sys.press_usage = 0;
+    }
 }
 /* s's image back in the GPU's memory: 1 when it went */
 static int rt_promote(Surf* s) {
@@ -975,7 +1269,7 @@ static int rt_promote(Surf* s) {
     u64 bytes;
     vk_render_end();
     if (rt_move(vk_cmd(), s, &want, &bytes) <= 0) return 0;
-    rt_sys_left(s);
+    surf_sys_left(s);
     g_rt_sys.back++;
     return 1;
 }
@@ -1116,6 +1410,7 @@ static void rtx_del(u64 gva) {
     g_rtx[i].s = NULL;
 }
 Surf* vk_rt_find(u64 gva) {
+    vk_shared_note(4);
     if (g_rtx_failed) {
         for (Surf* s = vk_surf_first(gva); s; s = vk_surf_next(s))
             if (s->gva == gva && s->is_rt) return s;
@@ -1211,6 +1506,7 @@ static void take_changed(Surf* s) {
 void vk_surf_wrote(Surf* s) {
     /* item 7b's events: its pixels changed, by a draw or a copy, blit or pack into it */
     if (g_settings.texture_events_shadow && !(s->gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, s->gva, rt_bytes(s));
+    vk_shared_note(3);
     take_changed(s);
     s->wgen = vk_surf_gen();
     s->wseq = ++g_wseq;
@@ -1430,6 +1726,7 @@ int vk_ms_load(Surf* s) { return vk_ms_moves(s) && (s->bl ? surf_load_bl(s) : su
 static void rt_reload(u64 gva) {
     Surf* s = vk_rt_find(gva);
     if (!s) return;
+    vk_surf_before_reset(s);
     vk_surf_wrote(s); /* the copies of it (crops) are out of date */
     if (s->f.depth || !s->f.raw || !moves_scaled(s)) {
         /* new memory over a target we can't load as is: memory is the truth. Its contents are undefined until it is
@@ -1452,7 +1749,52 @@ static void rt_reload(u64 gva) {
     s->draw_wseen = 0;
     vk_surf_relist(s);
 }
+static u64 g_rt_reloads_skipped; /* the reloads vk_rt_reloads_end left out, for the statistics */
+/* A clear's targets (render.c vk_render_clear): the reloads its lookup of them asks for (a target made, or one whose
+   memory changed) wait until the clear says which targets it covers whole. A covered one's old pixels are not wanted,
+   so memory is not loaded into it: its contents are undefined until the clear, as after a load that could not be
+   made. One game makes about 80 targets a frame at addresses it reuses, each first cleared, and loading them was a
+   sixth of the renderer thread's time */
+static struct {
+    int on;
+    u32 n;
+    u64 gva[16];
+} g_rt_defer;
+void vk_rt_reloads_defer(void) {
+    g_rt_defer.on = 1;
+    g_rt_defer.n = 0;
+}
+void vk_rt_reloads_end(Surf* const* covered, u32 ncovered) {
+    g_rt_defer.on = 0;
+    for (u32 i = 0; i < g_rt_defer.n; i++) {
+        const u64 gva = g_rt_defer.gva[i];
+        Surf* s = vk_rt_find(gva);
+        u32 k = 0;
+        while (s && k < ncovered && covered[k] != s) k++;
+        if (!s || k == ncovered) {
+            vk_rt_reload(gva);
+            continue;
+        }
+        g_rt_reloads_skipped++;
+        vk_render_end();
+        s->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        s->draw_wseen = 0;
+        s->gw = gpu_mem_generation();
+        vk_surf_relist(s);
+    }
+    g_rt_defer.n = 0;
+}
+u64 vk_rt_reloads_skipped(void) { return g_rt_reloads_skipped; }
 void vk_rt_reload(u64 gva) {
+    if (g_rt_defer.on) {
+        u32 i = 0;
+        while (i < g_rt_defer.n && g_rt_defer.gva[i] != gva) i++;
+        if (i < g_rt_defer.n) return;
+        if (g_rt_defer.n < sizeof g_rt_defer.gva / sizeof *g_rt_defer.gva) {
+            g_rt_defer.gva[g_rt_defer.n++] = gva;
+            return;
+        }
+    }
     VkResourceScope scope = vk_resource_begin();
     /* the console's GPU reads the target's memory as it is: the load is the runtime's work, which a game that times
        its frames must not count (stamp.c) */
@@ -1615,7 +1957,17 @@ static int flush_swizzle(VkCommandBuffer cb, Surf* s, VkBuffer buf, u64 at, cons
    scratch buffer stays as big as the most asked of it: whole rows of blocks, each band's bytes where the part's layout
    has them, the next band's copy into the scratch buffer after the moves out of it (vk_bl_barrier). A volume and a
    packed depth layer go whole, as flush_parts takes them, and a scaled target too: each band would blit its layer */
+static int flush_record_(VkCommandBuffer cb, Surf* s, VkBuffer buf, u64 at, const FlushPart* part);
 static int flush_record(VkCommandBuffer cb, Surf* s, VkBuffer buf, u64 at, const FlushPart* part) {
+    /* the console's GPU draws into guest memory: the copy that writes a target's pixels back is the runtime's own
+       work, left out of the reports' spans (stamp.c). 0.43 ms of the 13.7 ms a present a racing game's GPU timer read
+       in its race */
+    vk_stamp_runtime_begin();
+    const int recorded = flush_record_(cb, s, buf, at, part);
+    vk_stamp_runtime_end();
+    return recorded;
+}
+static int flush_record_(VkCommandBuffer cb, Surf* s, VkBuffer buf, u64 at, const FlushPart* part) {
     u32 row = guest_w(s) * s->f.bpp, pitch = (row + 15) & ~15u;
     u64 limit = g_vk.alloc_cap / VK_PART_SHARE, first, lo, hi;
     if (!s->bl) return flush_copy(cb, s, buf, at, row, part) != 0;
@@ -2442,12 +2794,30 @@ static int surf_publish(Surf* s) {
 }
 /* surf_publish counted by why (VkRtWatchStats, vk_lock held): its bytes, and the CPU's time in the outermost one, as
    a publish publishes the older targets under it first (vk_rt_before_publish_cpu) */
+/* the publishes under way, outermost first (publish_why), and how deep a publish made for another's sake may go
+   before such a target is written back. One level wrote back, with a wait for the GPU, about one target a present in
+   one game's town: its targets drawn at one address in several sizes meet one another's, and a parked one's publish
+   went through two of them */
+#define RT_PUB_STACK 16
+#define RT_NEST_MAX  4
+static struct {
+    const Surf* s[RT_PUB_STACK];
+    int n;
+} g_rt_pub;
+static int rt_in_publish(const Surf* t) {
+    for (int i = 0; i < g_rt_pub.n; i++)
+        if (g_rt_pub.s[i] == t) return 1;
+    return 0;
+}
 static int publish_why(Surf* s, int why) {
     static int depth;
     const u64 size = s ? flush_bytes(s) : 0, a = depth ? 0 : plat_ns();
+    if (depth < RT_PUB_STACK) g_rt_pub.s[depth] = s; /* rt_in_publish: not published again inside its own */
     depth++;
+    g_rt_pub.n = depth < RT_PUB_STACK ? depth : RT_PUB_STACK;
     const int r = surf_publish(s);
     depth--;
+    g_rt_pub.n = depth < RT_PUB_STACK ? depth : RT_PUB_STACK;
     if (!r) return 0;
     g_vk_rt_watch.by[why]++;
     g_vk_rt_watch.bytes[why] += size;
@@ -2488,17 +2858,20 @@ int vk_surf_keep_begin(Surf* s, VkImageKeep* k) {
     u64 size = rt_bytes(s), cpu = 0;
     VkOwnRes* r;
     *k = (VkImageKeep){0};
-    if (!own_traps() || !size || (s->gva >> 63) || ((s->gva | size) & 0xFFF) || !surf_publishable(s) ||
-        gmmu_run(s->gva, size, &cpu) != size || vk_own_cpu_read(cpu, size, KEEP_CPU_PRESENTS))
-        return 0;
+    if (!own_traps()) return k->why = VK_IMG_KEEP_NO_TRAPS, 0;
+    if (!size || (s->gva >> 63)) return k->why = VK_IMG_KEEP_UNPUBLISHABLE, 0;
+    if ((s->gva | size) & 0xFFF) return k->why = VK_IMG_KEEP_UNALIGNED, 0;
+    if (!surf_publishable(s)) return k->why = VK_IMG_KEEP_UNPUBLISHABLE, 0;
+    if (gmmu_run(s->gva, size, &cpu) != size) return k->why = VK_IMG_KEEP_RUNS, 0;
+    if (vk_own_cpu_read(cpu, size, KEEP_CPU_PRESENTS)) return k->why = VK_IMG_KEEP_CPU_READ, 0;
     if ((r = span_owner(cpu, size, &k->off)))
         vk_own_res_ref(r);
     else { /* memory's bytes, with the targets pending over them, as a release's publish stages them */
         u32 mem_wgen = s->mem_wgen;
-        if (!(r = vk_own_res_new(size, VK_OWN_BY_TARGET))) return 0;
+        if (!(r = vk_own_res_new(size, VK_OWN_BY_TARGET))) return k->why = VK_IMG_KEEP_NO_OWNER, 0;
         if (!vk_guest_read_device(s->gva, size, r->buf, 0)) {
             vk_own_res_unref(r);
-            return 0;
+            return k->why = VK_IMG_KEEP_NO_OWNER, 0;
         }
         s->mem_wgen = s->wgen; /* a target goes over nothing of its own */
         if (vk_rt_overlay(s->gva, size, r->buf, 0)) vk_all_barrier_by(VK_BAR_SURFACE, vk_cmd());
@@ -2507,7 +2880,7 @@ int vk_surf_keep_begin(Surf* s, VkImageKeep* k) {
         vk_own_publish(cpu, size, r, 0);
         if (span_owner(cpu, size, &k->off) != r) { /* landed instead (unified memory over it) */
             vk_own_res_unref(r);
-            return 0;
+            return k->why = VK_IMG_KEEP_NO_OWNER, 0;
         }
         k->made = 1;
         if (!s->is_rt) vk_tex_note_writeback(s); /* its image is memory's bytes, by their owner */
@@ -2588,14 +2961,15 @@ static int rt_overlay(u64 gva, u64 size, VkBuffer buf, u64 at, const Surf* of, i
         /* reaching past the range, or its copy refused: published (a copy into an owner on the GPU, no wait), as a
            release does and as rt_before_cpu does before a producer's publish, or written back where it can't be, the
            copy keeping the bytes the caller read either way. What the caller publishes over the overlap goes over that
-           owner after it. Not nested: an overlay inside that publish writes such a target back. Written back always,
+           owner after it. Nested up to RT_NEST_MAX deep, and never one a publish under way is of: past that, such a
+           target is written back. Written back always,
            it was a readback, a wait for the GPU and a landing, once a frame in one game's compute pass. A target past
            the range is mostly one whose memory a smaller surface took over since, and the program's writes there are
            newer than its pixels */
-        if (!g_rt_nested) {
-            g_rt_nested = 1;
+        if (g_rt_nested < RT_NEST_MAX && !rt_in_publish(s)) {
+            g_rt_nested++;
             const int published = vk_surf_publish(s);
-            g_rt_nested = 0;
+            g_rt_nested--;
             if (published) continue;
         }
         g_vk_rt_readbacks++;
@@ -2622,10 +2996,10 @@ static void rt_publish_newer(const Surf* s, u64 size, int whole) {
         for (u32 k = 0; k < runs && !met; k++)
             met = t->gva < s->gva + run[k][1] && t->gva + rt_bytes(t) > s->gva + run[k][0];
         if (!met) continue;
-        if (!g_rt_nested) {
-            g_rt_nested = 1;
+        if (g_rt_nested < RT_NEST_MAX && !rt_in_publish(t)) {
+            g_rt_nested++;
             const int published = vk_surf_publish(t);
-            g_rt_nested = 0;
+            g_rt_nested--;
             if (published) continue;
         }
         g_vk_rt_readbacks++;
@@ -2917,14 +3291,27 @@ Surf* vk_zt_array(u64 gva, u32 w, u32 h, u32 fmt, u32 tile, u32 layers, u64 laye
 
 static void rt_aside_check(Surf* s);
 void vk_rt_note_read(Surf* s) {
+    vk_shared_note(2);
     vk_surf_touch(s);
     if (!s->is_rt) return;
+    if (s->aside && gpu_spec()) { /* a resolve ahead of the renderer thread (prep.c) changes no target */
+        gpu_spec_fail("a target put aside");
+        return;
+    }
     if (s->aside) rt_aside_check(s);
+    /* a storage image kept over the target's memory (image_out.c), stored into since: a store kept over an owner
+       already there moves nothing asked below, and the target kept its old pixels. Published first, it does, as
+       texture.c's tex_check does for a texture */
+    if (vk_gfx_image_pending_besides(s->gva, rt_bytes(s), s)) vk_gfx_image_mem_need(s->gva, rt_bytes(s));
     /* writes the 3D engine's draws don't see: I2M uploads, constant updates and compute results landing there go
        to memory, which DMA and 2D copies would load (vk_rt_reload) but these don't */
     if (s->gw == gpu_mem_generation()) return;
     if (!gpu_mem_dirty_since(s->gw, s->gva, rt_bytes(s))) {
         s->gw = gpu_mem_generation(); /* still unwritten as of now: the next check asks only about later writes */
+        return;
+    }
+    if (gpu_spec()) {
+        gpu_spec_fail("a target to reload");
         return;
     }
     vk_rt_reload(s->gva);
@@ -3235,8 +3622,9 @@ static int tex_superseded(const Surf* s) {
     return !s->is_rt && s->took_drawn && s->size && span_drawn_over(s, s->gva, s->size, s->took_wseq);
 }
 void vk_tex_took(Surf* t) { t->took_wseq = g_wseq; }
+static u64 g_copies_gone, g_copies_gone_bytes; /* rt_copies_let_go's, so far: for the statistics */
 void vk_rt_kinds(VkRtKinds* k) {
-    *k = (VkRtKinds){0};
+    *k = (VkRtKinds){.copies_gone = g_copies_gone, .copies_gone_bytes = g_copies_gone_bytes};
     for (int lru = VK_LRU_RT; lru <= VK_LRU_RT + LRU_AGED; lru += LRU_AGED)
         for (u32 r = g_rows.lists[lru].head; r; r = g_rows.lru[r].next) {
             const Surf* s = g_rows.surf[r];
@@ -3247,6 +3635,10 @@ void vk_rt_kinds(VkRtKinds* k) {
             for (const Surf* c = s->crop; c; c = c->next) {
                 k->copies++;
                 k->copy_bytes += c->bytes;
+                if (c->copy_why < VK_RT_COPY_N) {
+                    k->copies_by[c->copy_why]++;
+                    k->copy_bytes_by[c->copy_why] += c->bytes;
+                }
             }
         }
 }
@@ -3321,6 +3713,7 @@ void vk_rt_drawn_full(Surf* s) {
     mem_baseline(s);
 }
 int vk_rt_drawn_fresh(Surf* s) { return vk_rt_drawn_fresh_in(s, 0, rt_bytes(s)); }
+u64 vk_rt_bytes(const Surf* s) { return rt_bytes(s); }
 void vk_surf_stored(Surf* s) {
     if (s->gva >> 63) return;
     vk_rt_drawn_full(s); /* the publish wrote every byte: the baseline is from now, after its stamp */
@@ -3362,6 +3755,7 @@ int vk_rt_drawn_in(u64 lo, u64 hi, Surf** out, int max) {
 /* a surface's image and views go when the frame being recorded is done (descriptors in it may name them), the BC7
    image being made for it too */
 static void surf_free(Surf* s) {
+    vk_surf_before_reset(s);
     const u32 r = s->row;
     vk_tex_unhost(s); /* its targets get images of their own first */
     if (s->host) { /* a view of its host's image: the image stays the host's */
@@ -3389,7 +3783,7 @@ static void surf_free(Surf* s) {
         row_drop(s);
     }
     if (s->is_rt) rt_pages(s, -1);
-    rt_sys_left(s);
+    surf_sys_left(s);
     if (s->gva >> 63) g_parked--;
     linear_drop(s);
     if (s->in_drawn) {
@@ -3441,7 +3835,7 @@ static u64 tex_give_way(Surf* s, u64 want) {
         }
         return 0; /* frees no device memory */
     }
-    const u64 moved = want != ~0ull ? vk_tex_demote(s) : 0;
+    const u64 moved = want != ~0ull ? tex_demote_one(s) : 0;
     if (moved) {
         SNX_ZONE_T(z, "vk mem texture reclaim", "%lluKB, epoch %u: moved to system memory",
                    (unsigned long long)(moved >> 10), vk_ww_epoch());
@@ -3507,7 +3901,11 @@ static u64 rt_give_way(Surf* s, int lossy) {
                    (unsigned long long)(s->bytes >> 10), vk_ww_epoch());
         return surf_evict(s);
     }
-    if (s->demoted) return 0;
+    /* its copies go whichever way it stays: a bind that asks for one makes it again from s (rt_copy), and none asked
+       while s went unused this long. They stayed in the GPU's memory with s set aside or moved: a game at a dynamic
+       resolution held 1.9 GB of copies while its heap was at the budget */
+    const u64 copies = rt_copies_let_go(s, g_vk_present + 1, ~0ull);
+    if (s->demoted) return copies;
     const char* no = "";
     const u64 moved = rt_demote(s, &no);
     if (moved || lossy != VK_RECLAIM_ANY) {
@@ -3515,7 +3913,7 @@ static u64 rt_give_way(Surf* s, int lossy) {
         SNX_ZONE_T(z, "vk mem target reclaim", "%ux%u %lluKB, epoch %u: %s", s->w, s->h,
                    (unsigned long long)(s->bytes >> 10), vk_ww_epoch(),
                    moved ? "moved to system memory, set aside" : "idle, set aside");
-        return moved;
+        return moved + copies;
     }
     g_rt_sys.lost++;
     g_rt_sys.lost_bytes += s->bytes;
@@ -3526,7 +3924,7 @@ static u64 rt_give_way(Surf* s, int lossy) {
         s->w, s->h, (unsigned long long)(s->gva & ~(1ull << 63)), s->fkey, (unsigned long long)(s->bytes >> 10), no);
     SNX_ZONE_T(z, "vk mem target reclaim", "%ux%u %lluKB, epoch %u: under budget pressure, pixels only here", s->w,
                s->h, (unsigned long long)(s->bytes >> 10), vk_ww_epoch());
-    return surf_evict(s);
+    return copies + surf_evict(s);
 }
 static u64 surf_evict(Surf* s) {
     if (s->row && lru_kind(s->row) == VK_LRU_TEX) vk_tex_evicted(s); /* statistics: one made again later counts */
@@ -3623,6 +4021,45 @@ static u64 rt_reclaim_superseded(u32 before, u64 want) {
         }
     return freed;
 }
+void vk_rt_copy_free(Surf* x) {
+    surf_changed(x->gva); /* the table's epoch at its address moves: no texture memo keeps the copy after this */
+    for (int i = 0; i < x->nsv; i++) vk_defer_image(VK_NULL_HANDLE, 0, x->sv[i].v, VK_NULL_HANDLE);
+    if (x->att) vk_defer_image(VK_NULL_HANDLE, 0, x->att, VK_NULL_HANDLE);
+    if (x->att_linear) vk_defer_image(VK_NULL_HANDLE, 0, x->att_linear, VK_NULL_HANDLE);
+    vk_defer_image(x->img, x->mem, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    vk_defer_bytes(x->bytes);
+    SNX_MEM_FREE_D(x, "render targets"); /* rt_copy allocated it with this kind */
+    free(x);
+}
+/* rt_copy lets a target's old copies go only when a bind asks it for another copy, and a game at a dynamic resolution
+   that samples its targets whole again at full size asks for none: the copies of its corners at the 15 to 20 sizes
+   it went through stayed until the targets went, 270 of them and 848 MB where three were in use each frame. A trim
+   under pressure lets go of those no bind asked for in VK_RT_COPY_TRIM_PRESENTS, as a lossless step */
+/* s's copies no bind asked for since `before`, up to want bytes: their bytes. Not a feedback draw's save copy
+   (predraw) */
+static u64 rt_copies_let_go(Surf* s, u32 before, u64 want) {
+    u64 freed = 0;
+    for (Surf** pp = &s->crop; *pp && freed < want;) {
+        Surf* x = *pp;
+        if (x->predraw || (i32)((u32)x->last_used - before) >= 0) {
+            pp = &x->next;
+            continue;
+        }
+        *pp = x->next;
+        freed += x->bytes;
+        g_copies_gone++;
+        g_copies_gone_bytes += x->bytes;
+        vk_rt_copy_free(x);
+    }
+    return freed;
+}
+static u64 rt_copies_reclaim(u32 before, u64 want) {
+    u64 freed = 0;
+    for (int lru = VK_LRU_RT; lru <= VK_LRU_RT + LRU_AGED && freed < want; lru += LRU_AGED)
+        for (u32 r = g_rows.lists[lru].head; r && freed < want; r = g_rows.lru[r].next)
+            freed += rt_copies_let_go(g_rows.surf[r], before, want - freed);
+    return freed;
+}
 u64 vk_rt_reclaim_superseded(u32 before, u64 want) {
     VkResourceScope scope = vk_resource_begin();
     u64 freed = rt_reclaim_superseded(before, want);
@@ -3647,8 +4084,8 @@ u64 vk_tex_reclaim_superseded(u32 before, u64 want) {
 }
 
 /* ------------------------------------------------------------ the budget */
-/* A trim that found the images short of memory, where ASTC textures are held as RGBA8 by astc_mode=1 (Exact; Auto makes
-   them BC7 by itself, vk_astc_auto_trimmed) on a GPU that samples BCn but not ASTC: the log suggests astc_mode=2 (BC7)
+/* A trim that found the images short of memory, where ASTC textures are held as RGBA8 by astc_textures=1 (Exact) on a GPU that
+   samples BCn but not ASTC: the log suggests astc_textures=0 (Approximate)
    once a run, with the numbers (snx_astc_bc_suggest).
    Short: an image allocation found no memory (force), the caches left past their budget once all that could go went,
    or the working set evicted (what the last eight presents used, the trim's second step), which the next frames load
@@ -3660,7 +4097,7 @@ static void astc_bc_suggest(int force, u64 extra, u64 usage, u64 budget, u64 fre
               : working       ? SNX_ASTC_SHORT_WORKING_SET
                               : SNX_ASTC_SHORT_NONE;
     char said[128];
-    if (!snx_astc_bc_suggest(vk_astc_bc7() || g_settings.astc_mode == 0, g_vk.astc_bc7_could, 0, astc, why)) return;
+    if (!snx_astc_bc_suggest(vk_astc_bc7(), g_vk.astc_bc7_could, 0, astc, why)) return;
     if (why == SNX_ASTC_SHORT_NO_MEMORY)
         snprintf(said, sizeof said, "an image of %llu MB found no memory", (unsigned long long)(extra >> 20));
     else if (why == SNX_ASTC_SHORT_PAST_BUDGET)
@@ -3671,7 +4108,7 @@ static void astc_bc_suggest(int force, u64 extra, u64 usage, u64 budget, u64 fre
                  (unsigned long long)(working >> 20));
     LOG_LIMIT(
         1,
-        "vulkan: %s, %llu of %llu MB budgeted in use: astc_mode=2 (BC7, Settings > Graphics) would hold the %llu MB "
+        "vulkan: %s, %llu of %llu MB budgeted in use: astc_textures=0 (Approximate, Settings > Graphics) would hold the %llu MB "
         "of ASTC textures decoded to RGBA8 in a quarter, encoded again as BC7 between frames\n",
         said, (unsigned long long)(usage >> 20), (unsigned long long)(budget >> 20), (unsigned long long)(astc >> 20));
 }
@@ -3770,32 +4207,35 @@ void vk_surf_mapping_changed(u64 gva, u64 size) {
     }
 }
 static int ended_live(u32 r) {
-    const u64 gva = g_rows.surf[r]->gva;
+    const u64 gva = g_rows.surf[r]->gva & ~(1ull << 63);
     return g_rows.ended_by[r] == 2 ? gmmu_translate(gva) != 0 : gpu_texture_live(gva);
 }
-/* row r at the head of the list of ended textures, ended as `by` says */
+/* row r at the head of the list of ended surfaces, ended as `by` says */
 static void ended_link(u32 r, u8 by) {
     g_rows.ended_by[r] = by;
     g_rows.ended_at[r] = g_vk_present;
     link_before(g_rows.ended, &g_rows.ended_list, r, g_rows.ended_list.head);
 }
-/* the textures in those ranges whose first page is mapped no more go on the list of the ended */
+/* the surfaces in those ranges whose first page is mapped no more go on the list of the ended */
 static void remapped_collect(void) {
     if (!g_remapped.n && !g_remapped.all) return;
-    for (int list = VK_LRU_TEX; list <= VK_LRU_TEX + LRU_AGED; list += LRU_AGED)
-        for (u32 r = g_rows.lists[list].head; r; r = g_rows.lru[r].next) {
-            const Surf* s = g_rows.surf[r];
-            int in = g_remapped.all;
-            for (u32 i = 0; i < g_remapped.n && !in; i++)
-                in = s->gva < g_remapped.gva[i] + g_remapped.size[i] &&
-                     g_remapped.gva[i] < s->gva + (s->size ? s->size : 1);
-            if (!in || s->is_rt || g_rows.ended_by[r] || gmmu_translate(s->gva)) continue;
-            ended_link(r, 2);
-        }
+    for (int kind = VK_LRU_TEX; kind <= VK_LRU_RT; kind++)
+        for (int list = kind; list <= kind + LRU_AGED; list += LRU_AGED)
+            for (u32 r = g_rows.lists[list].head; r; r = g_rows.lru[r].next) {
+                const Surf* s = g_rows.surf[r];
+                const u64 gva = s->gva & ~(1ull << 63);
+                const u64 len = s->is_rt ? rt_bytes(s) : (s->size ? s->size : 1);
+                int in = g_remapped.all;
+                for (u32 i = 0; i < g_remapped.n && !in; i++)
+                    in = gva < g_remapped.gva[i] + g_remapped.size[i] && g_remapped.gva[i] < gva + len;
+                if (!in || g_rows.ended_by[r] || gmmu_translate(gva)) continue;
+                ended_link(r, 2);
+            }
     g_remapped.n = 0;
     g_remapped.all = 0;
 }
-/* the textures at the addresses whose last object ended since the last call go on the list of those */
+/* the surfaces (textures and render targets, parked too) at the addresses whose last object ended since the last call
+   go on the list of those */
 static void ended_collect(void) {
     u64 gva[256];
     remapped_collect();
@@ -3803,23 +4243,32 @@ static void ended_collect(void) {
         for (u32 i = 0; i < n; i++)
             for (u32 r = g_rows.hash[hkey(gva[i])]; r; r = g_rows.hnext[r]) {
                 const Surf* s = g_rows.surf[r];
-                if (s->gva == gva[i] && !s->is_rt && !g_rows.ended_by[r] && g_rows.list[r]) ended_link(r, 1);
+                if ((s->gva & ~(1ull << 63)) == gva[i] && !g_rows.ended_by[r] && g_rows.list[r]) ended_link(r, 1);
             }
         if (n < 256) break;
     }
 }
-/* up to want bytes of them freed: those memory can give again, ended and unused since before `before`. One at whose
-   address the game made an object since is a texture as any other */
-static u64 ended_reclaim(u64 want, u32 before) {
+/* up to want bytes of them freed: ended and unused since before `before`. With lossy == 0 only lossless surfaces go;
+   with lossy == 1 lossy ended surfaces go before any live lossy surface is touched. Render-target bytes go in
+   *rt_freed when non-NULL */
+static u64 ended_reclaim(u64 want, u32 before, int lossy, u64* rt_freed) {
     u64 freed = 0;
     for (u32 r = g_rows.ended_list.head, n; r && freed < want; r = n) {
         n = g_rows.ended[r].next;
         Surf* s = g_rows.surf[r];
         if (ended_live(r))
             ended_unlink(r);
-        else if ((i32)((u32)s->last_used - before) < 0 && (i32)(g_rows.ended_at[r] - before) < 0 && lossless(s) &&
-                 !vk_gfx_image_holds(s))
-            freed += surf_evict(s);
+        else if ((i32)((u32)s->last_used - before) < 0 && (i32)(g_rows.ended_at[r] - before) < 0 &&
+                 (lossy ? !lossless(s) : lossless(s)) && !vk_gfx_image_holds(s)) {
+            const int is_rt = s->is_rt;
+            if (lossy && is_rt && !s->demoted) {
+                g_rt_sys.lost++;
+                g_rt_sys.lost_bytes += s->bytes;
+            }
+            const u64 b = surf_evict(s);
+            freed += b;
+            if (is_rt && rt_freed) *rt_freed += b;
+        }
     }
     g_ended_freed += freed;
     return freed;
@@ -3832,10 +4281,12 @@ u64 vk_surf_ended_freed(void) { return g_ended_freed; }
    where it loads 49 */
 void vk_surf_ended_frame(void) {
     ended_collect();
-    if (!g_rows.ended_list.head) return;
     u64 usage, budget;
     vk_mem_use(&usage, &budget);
-    if (usage >= budget / 5 * 4) ended_reclaim(~0ull, vk_present_before(2000000000ull, 30));
+    if (usage < budget / 5 * 4) return;
+    const u32 before = vk_present_before(2000000000ull, 30);
+    if (g_rows.ended_list.head) ended_reclaim(~0ull, before, 0, NULL);
+    vk_buf_reclaim_ended(before, ~0ull);
 }
 /* What a trim leaves free of the budget: a sixteenth of it, 128 MiB at least and 256 MiB at most, and never more
    than a quarter. The trim started at 90% of the budget and freed what had gone unused for a second down to 80%: a
@@ -3848,10 +4299,10 @@ static u64 trim_head(u64 budget) {
     if (head > (256ull << 20)) head = 256ull << 20;
     return head > budget / 4 ? budget / 4 : head;
 }
-static u32 g_forced;    /* the present a failed allocation last forced a trim (+1) */
-static u32 g_heap_swept; /* the present the heap's own use last freed the superseded targets (+1) */
-static u32 g_oom;       /* the present an image allocation last found no memory (+1) */
-static u64 g_oom_bytes; /* the smallest size that found none in that present */
+static u32 g_forced;     /* the present a failed allocation last forced a trim (+1) */
+static u32 g_heap_swept; /* the present the heap's own use last swept dead entries (+1) */
+static u32 g_oom;        /* the present an image allocation last found no memory (+1) */
+static u64 g_oom_bytes;  /* the smallest size that found none in that present */
 static u32 g_oom_target; /* the same of render targets */
 static u64 g_oom_target_bytes;
 u64 vk_mem_trimmed(void) { return g_trimmed; }
@@ -3932,9 +4383,18 @@ void vk_tex_refine_frame(void) {
    GPU's memory never had any in a racing game's race, and the textures its frames used stayed in system memory,
    sampled over the bus. The use counted is less what waits to be freed: what a swap lets go is the GPU's again when
    the frame is done, and the move back that finds no memory now is tried again at the next present */
-/* room within high for bytes more of the GPU's memory, its use *use: textures no present used since cold moved into
-   system memory, the least recently used first, from row *coldr on (0: none). 1 when it fits */
-static int room_for(u64* use, u64 bytes, u64 high, u32* coldr, u32 cold) {
+/* room within high for bytes more of the GPU's memory, its use *use: first ended lossless surfaces/buffers (Level 1),
+   then textures no present used since cold moved into system memory, the least recently used first, from row *coldr
+   on (0: none), and under PCIe bandwidth pressure idle lossless textures evicted when demoting leaves no room. 1 when
+   it fits */
+static int room_for(u64* use, u64 bytes, u64 high, u32* coldr, u32 cold, int bw_press) {
+    if (*use + bytes > high) {
+        const u32 ended_before = vk_present_before(0, 2);
+        const u64 need = *use + bytes - high;
+        u64 got = g_rows.ended_list.head ? ended_reclaim(need, ended_before, 0, NULL) : 0;
+        if (got < need) got += vk_buf_reclaim_ended(ended_before, need - got);
+        *use = *use > got ? *use - got : 0;
+    }
     while (*use + bytes > high && *coldr) {
         Surf* c = g_rows.surf[*coldr];
         *coldr = g_rows.lru[*coldr].next;
@@ -3943,77 +4403,162 @@ static int room_for(u64* use, u64 bytes, u64 high, u32* coldr, u32 cold) {
             break;
         }
         if (c->demoted || vk_gfx_image_holds(c)) continue;
-        const u64 got = vk_tex_demote(c);
+        u64 got = tex_demote_one(c);
+        if (!got && bw_press && lossless(c)) got = surf_evict(c);
         *use = *use > got ? *use - got : 0;
     }
     return *use + bytes <= high;
 }
-void vk_tex_promote_frame(void) {
-    if (!g_settings.texture_system_memory) return;
-    u64 usage, budget;
-    vk_mem_use(&usage, &budget);
-    const u64 head = trim_head(budget), high = budget > head ? budget - head : 0, pending = vk_deferred_bytes();
-    u64 use = usage > pending ? usage - pending : 0, moved = 0;
-    const u32 hot = vk_present_before(0, 2), cold = vk_present_before(0, 30);
-    u32 looked = 0, coldr = g_rows.lists[VK_LRU_TEX].head;
-    for (u32 r = g_rows.lists[VK_LRU_TEX].tail, p; r && looked < 256 && moved < (16ull << 20); r = p, looked++) {
-        p = g_rows.lru[r].prev;
-        Surf* t = g_rows.surf[r];
-        if ((i32)((u32)t->last_used - hot) < 0) break;
-        if (!t->demoted) continue;
-        if (!room_for(&use, t->sys_bytes, high, &coldr, cold)) break;
-        const u64 b = t->sys_bytes;
-        if (vk_tex_promote(t)) moved += b, use += b;
-    }
+/* Per-frame PCIe read-bandwidth mark (32 MiB/frame ~ 1.9 GB/s at 60 fps) where promotion switches to most-read first
+   and expands its per-present budget from 16 to 64 MiB */
+#define SYS_BW_PRESS_BYTES (32ull << 20)
+#define SYS_PROMOTE_CAP    (16ull << 20)
+#define SYS_PROMOTE_BW_CAP (64ull << 20)
+static u64 surf_bw_score(const Surf* s) {
+    const u64 reads = s->sys_read_at == g_vk_present ? (u64)s->sys_reads : 0ull;
+    return reads * s->sys_bytes;
 }
-/* Once a present, the render targets in system memory (rt_demote): those the last two presents used go back into the
-   GPU's memory as the demoted textures do (vk_tex_promote_frame), the most recently used first, while it has room.
-   Every 30 presents, while the heap they went to is past its own budget less a head, the least recently used of the
-   rest go, their pixels with them: that memory is the system's, which the texture tier and the mirror's granules
-   take too, and the targets would otherwise keep all of it */
-void vk_rt_sys_frame(void) {
-    if (!g_rt_sys.n) return;
+static void promote_kind(int kind) {
     u64 usage, budget;
     vk_mem_use(&usage, &budget);
     const u64 head = trim_head(budget), high = budget > head ? budget - head : 0, pending = vk_deferred_bytes();
     u64 use = usage > pending ? usage - pending : 0, moved = 0;
     const u32 hot = vk_present_before(0, 2), cold = vk_present_before(0, 30);
-    u32 looked = 0, coldr = g_settings.texture_system_memory ? g_rows.lists[VK_LRU_TEX].head : 0;
-    for (u32 r = g_rows.lists[VK_LRU_RT].tail, p; r && looked < 256 && moved < (16ull << 20); r = p, looked++) {
+    const int bw_press = sys_bw_now() >= SYS_BW_PRESS_BYTES;
+    const u64 limit = bw_press ? SYS_PROMOTE_BW_CAP : SYS_PROMOTE_CAP;
+    u32 coldr = g_settings.texture_system_memory || bw_press ? g_rows.lists[VK_LRU_TEX].head : 0;
+    /* Collect hot demoted candidates (last_used >= hot, strictly disjoint from ended_reclaim and cold evictions) */
+    Surf* cand[64];
+    u32 ncand = 0, looked = 0;
+    for (u32 r = g_rows.lists[kind].tail, p; r && looked < 256 && ncand < 64; r = p, looked++) {
         p = g_rows.lru[r].prev;
         Surf* s = g_rows.surf[r];
         if ((i32)((u32)s->last_used - hot) < 0) break;
         if (!s->demoted || vk_gfx_image_holds(s)) continue;
-        if (!room_for(&use, s->sys_bytes, high, &coldr, cold)) break;
-        const u64 b = s->sys_bytes;
-        if (rt_promote(s)) moved += b, use += b;
+        cand[ncand++] = s;
     }
-    if (g_vk_present % 30 || !g_rt_sys.heap) return;
-    DevMemBudget heaps[VK_MAX_MEMORY_HEAPS];
-    vk_devmem_budgets(heaps);
-    const DevMemBudget* sys = &heaps[g_rt_sys.heap - 1];
-    const u64 sys_high = sys->budget - trim_head(sys->budget);
-    if (sys->usage <= sys_high) return;
-    const u64 over = sys->usage - sys_high;
+    if (bw_press && ncand > 1) {
+        /* Insertion sort by PCIe read traffic descending, preserving MRU order on ties */
+        for (u32 i = 1; i < ncand; i++) {
+            Surf* key = cand[i];
+            const u64 ks = surf_bw_score(key);
+            u32 j = i;
+            while (j > 0 && surf_bw_score(cand[j - 1]) < ks) {
+                cand[j] = cand[j - 1];
+                j--;
+            }
+            cand[j] = key;
+        }
+    }
+    for (u32 i = 0; i < ncand && moved < limit; i++) {
+        Surf* s = cand[i];
+        if (!s->demoted) continue;
+        const u64 b = s->sys_bytes;
+        if (!room_for(&use, b, high, &coldr, cold, bw_press)) {
+            if (bw_press) continue; /* a smaller hot surface may still fit */
+            break;
+        }
+        const int ok = kind == VK_LRU_RT ? rt_promote(s) : vk_tex_promote(s);
+        if (ok) {
+            if (kind == VK_LRU_TEX && g_rt_sys.tex_n) g_rt_sys.tex_n--;
+            if (bw_press) g_rt_sys.bw_promotes++;
+            moved += b;
+            use += b;
+        }
+    }
+}
+/* Once a present, the surfaces in system memory (rt_demote, vk_tex_demote): those the last two presents used go back
+   into the GPU's memory while it has room (most-read first with a 64 MiB cap under PCIe bandwidth pressure).
+   Surfaces stay while the system heap has headroom; once it passes its budget less rt_sys_head, they go on any present
+   (paced by RT_SYS_PRESS_WAIT presents for deferred frees unless usage climbs): Level 1 ended objects first (textures
+   then render targets), Level 2 lossless demoted textures, then Level 4 live-object render targets oldest first */
+#define RT_SYS_PRESS_WAIT 4u
+/* Headroom below the system heap's budget where demoted surfaces are evicted ahead of it: an eighth of the budget, or
+   trim_head where that is larger (trim_head caps at 256 MiB, where a burst of demotions on a large system heap ran
+   past the budget before the next check) */
+static u64 rt_sys_head(u64 budget) {
+    const u64 head = trim_head(budget), eighth = budget / 8;
+    return eighth > head ? eighth : head;
+}
+/* Whether a surface's address has no live guest texture object (parked targets set bit 63 on gva). Only asked when the
+   front end reports texture objects (gpu_textures_added) */
+static int rt_obj_dead(const Surf* s) { return !gpu_texture_live(s->gva & ~(1ull << 63)); }
+/* Demoted surfaces of `kind` last used before `before`, oldest first, up to `want` bytes: bytes freed, count in *went.
+   With dead_only set, only surfaces whose guest texture object has ended go */
+static u64 sys_evict_kind(int kind, u32 before, u64 want, int dead_only, u32* went) {
     u64 freed = 0;
-    u32 went = 0;
-    for (int lru = VK_LRU_RT + LRU_AGED; lru >= VK_LRU_RT && freed < over; lru -= LRU_AGED)
-        for (u32 r = g_rows.lists[lru].head, n; r && freed < over; r = n) {
-            n = g_rows.lru[r].next;
+    u32 n = 0;
+    for (int lru = kind + LRU_AGED; lru >= kind && freed < want; lru -= LRU_AGED)
+        for (u32 r = g_rows.lists[lru].head, next; r && freed < want; r = next) {
+            next = g_rows.lru[r].next;
             Surf* s = g_rows.surf[r];
-            if (!s->demoted || (i32)((u32)s->last_used - hot) >= 0 || vk_gfx_image_holds(s)) continue;
+            if ((i32)((u32)s->last_used - before) >= 0) break;
+            if (!s->demoted || vk_gfx_image_holds(s)) continue;
+            if (dead_only && !rt_obj_dead(s)) continue;
             freed += s->sys_bytes;
-            went++;
-            g_rt_sys.lost++;
-            g_rt_sys.lost_bytes += s->sys_bytes;
+            n++;
+            if (kind == VK_LRU_RT) {
+                g_rt_sys.lost++;
+                g_rt_sys.lost_bytes += s->sys_bytes;
+            }
             surf_evict(s);
         }
-    if (went)
-        LOG_LIMIT(8,
-                  "vulkan: system memory heap %u has %llu MB in use of a budget of %llu MB, past it less a head: %u "
-                  "render targets moved there went, %llu MB, with pixels memory lacks\n",
-                  g_rt_sys.heap - 1, (unsigned long long)(sys->usage >> 20), (unsigned long long)(sys->budget >> 20),
-                  went, (unsigned long long)(freed >> 20));
+    *went = n;
+    return freed;
+}
+static int rt_sys_press_ready(u64 usage) {
+    if (!g_rt_sys.press_at || usage > g_rt_sys.press_usage) return 1;
+    return (u32)(g_vk_present + 1u - g_rt_sys.press_at) >= RT_SYS_PRESS_WAIT;
+}
+/* Pressure sweep of demoted surfaces when the system heap passes its budget less rt_sys_head: Level 1 ended objects
+   first (textures then render targets), Level 2 lossless demoted textures, then live-object render targets oldest
+   first only for what remains. Safe to call outside surf_reclaim's walk */
+static void rt_sys_pressure(const DevMemBudget* sys, u32 hot) {
+    if (!sys->budget) return;
+    const u64 head = rt_sys_head(sys->budget);
+    const u64 sys_high = sys->budget > head ? sys->budget - head : 0;
+    if (sys->usage <= sys_high) {
+        g_rt_sys.press_at = 0;
+        g_rt_sys.press_usage = 0;
+        return;
+    }
+    if (!rt_sys_press_ready(sys->usage)) return;
+    const u64 over = sys->usage - sys_high;
+    const int has_objs = gpu_textures_added() != 0;
+    u32 dead_tex = 0, dead_rt = 0, live_tex = 0, live_rt = 0;
+    u64 freed = 0;
+    if (has_objs) {
+        freed += sys_evict_kind(VK_LRU_TEX, hot, over, 1, &dead_tex);
+        if (freed < over) freed += sys_evict_kind(VK_LRU_RT, hot, over - freed, 1, &dead_rt);
+    }
+    if (freed < over) freed += sys_evict_kind(VK_LRU_TEX, hot, over - freed, 0, &live_tex);
+    if (freed < over) freed += sys_evict_kind(VK_LRU_RT, hot, over - freed, 0, &live_rt);
+    const u32 total = dead_tex + dead_rt + live_tex + live_rt;
+    if (!total) return;
+    g_rt_sys.press_at = g_vk_present + 1u;
+    g_rt_sys.press_usage = sys->usage;
+    LOG_LIMIT(8,
+              "vulkan: system memory heap %u has %llu MB in use of a budget of %llu MB, past it less %llu MB: %u "
+              "demoted surfaces went, %llu MB (%u textures, %u render targets; %u with no live texture object)\n",
+              g_rt_sys.heap - 1, (unsigned long long)(sys->usage >> 20), (unsigned long long)(sys->budget >> 20),
+              (unsigned long long)(head >> 20), total, (unsigned long long)(freed >> 20), dead_tex + live_tex,
+              dead_rt + live_rt, dead_tex + dead_rt);
+}
+void vk_tex_promote_frame(void) {
+    if (g_settings.texture_system_memory) promote_kind(VK_LRU_TEX);
+    if ((g_rt_sys.n || g_rt_sys.tex_n) && g_rt_sys.heap) {
+        DevMemBudget heaps[VK_MAX_MEMORY_HEAPS];
+        vk_devmem_budgets(heaps);
+        rt_sys_pressure(&heaps[g_rt_sys.heap - 1], vk_present_before(0, 2));
+    }
+}
+void vk_rt_sys_frame(void) {
+    if (g_rt_sys.n) promote_kind(VK_LRU_RT);
+    if ((g_rt_sys.n || g_rt_sys.tex_n) && g_rt_sys.heap) {
+        DevMemBudget heaps[VK_MAX_MEMORY_HEAPS];
+        vk_devmem_budgets(heaps);
+        rt_sys_pressure(&heaps[g_rt_sys.heap - 1], vk_present_before(0, 2));
+    }
 }
 /* vk_surf_reclaim with the most bytes an entry may have */
 static u64 trim_reclaim(int kind, u32 before, u64 want, int lossy, u64 most, int keep_back) {
@@ -4034,28 +4579,40 @@ void vk_mem_trim(u64 extra, int force) {
     vk_mem_use(&usage, &budget);
     usage += extra;
     const u64 head = trim_head(budget);
-    if (force) { /* the allocation's size, less what evictions before it are releasing already: not what moves
-                    release, which goes back to a block no request takes while it is emptied */
-        u64 gone = vk_deferred_bytes() - vk_deferred_moved();
-        need = extra > gone ? extra - gone : 0;
+    if (force) {
+        /* An allocation found no memory: the heap is at its budget, or the free space inside its blocks is in pieces
+           no run of the request's fits. The use the caches count leaves those pieces out (vk_mem_use), and in a
+           racing game at a dynamic resolution it stayed 0.4 to 1.1 GB under the steps' marks while the heap was at
+           its budget: each forced trim then freed nothing, 1,101 allocations found none and the draws that needed them
+           went without, the scene flickering. The heap's own use then, and the whole allocation: what evictions
+           before it release goes back to the blocks as more pieces, which need not hold its run */
+        const u64 heap = vk_mem_heap_use() + vk_deferred_bytes() + extra;
+        if (heap > usage) usage = heap;
+        need = extra;
     } else if (usage <= vk_mem_trim_start(budget)) {
-        /* The caches count the free space inside the blocks as room, but a request takes only a run of its own kind
-           and size, and the driver's heap can be at its budget while that space is in pieces no request takes. Then
-           the render targets later ones drew all over go after two presents, once a present, though the hold below
-           would keep them for a second: they are lossless. A game at a dynamic resolution that places its frame's
-           targets in one pool, at offsets that move each frame, made about 30 targets a frame at 30 frames a
-           second. A second of them held 5 to 8 GB of a 14.6 GB budget while the caches counted 3 GB of room in the
-           blocks, so no trim ran until an image found no memory, every second and a half: the forced trim then freed
-           5 to 8 GB of targets, too late for that image, and its draws went without it. The textures that took
-           targets' pixels where later targets drew all over go with them (tex_superseded) */
+        /* The caches count the free space inside the blocks as room, so freeing live entries inside them only widens
+           the holes without lowering vk_mem_heap_use until whole blocks empty: running the trim's steps here thrashed
+           live textures and targets and oscillated Auto ASTC while vk_mem_use fell to 4 GB of an 11 GB budget. Sweep
+           only what is already dead (superseded surfaces, ended texture objects and stale copies), once a present,
+           and leave live entries until vk_mem_use passes the start or an allocation fails */
         if (g_heap_swept != g_vk_present + 1 && vk_mem_heap_use() + extra > vk_mem_trim_start(budget)) {
             g_heap_swept = g_vk_present + 1;
-            g_trimmed += vk_rt_reclaim_superseded(vk_present_before(0, 2), ~0ull);
-            g_trimmed += vk_tex_reclaim_superseded(vk_present_before(0, 2), ~0ull);
+            const u32 before = vk_present_before(0, 2);
+            g_trimmed += vk_rt_reclaim_superseded(before, ~0ull);
+            g_trimmed += vk_tex_reclaim_superseded(before, ~0ull);
+            g_trimmed += rt_copies_reclaim(vk_present_before(0, VK_RT_COPY_TRIM_PRESENTS), ~0ull);
+            ended_collect();
+            g_trimmed += ended_reclaim(~0ull, before, 0, NULL);
+            g_trimmed += vk_buf_reclaim_ended(before, ~0ull);
         }
         return;
     }
     SNX_ZONE_V(z, "vk mem trim", force);
+    if ((g_rt_sys.n || g_rt_sys.tex_n) && g_rt_sys.heap) {
+        DevMemBudget heaps[VK_MAX_MEMORY_HEAPS];
+        vk_devmem_budgets(heaps);
+        rt_sys_pressure(&heaps[g_rt_sys.heap - 1], vk_present_before(0, 2));
+    }
     /* What goes first is what can be had again without loss: textures (loaded again from memory), own buffers (copied
        again), then render targets memory holds. Those unused for a second go down to two heads under the budget
        (trim_head), room for what comes next. The working set itself (unused for eight presents) goes only to stay
@@ -4079,9 +4636,11 @@ void vk_mem_trim(u64 extra, int force) {
        presents (21% in a quieter one) had the shape of one freed in the 120 presents before. Each was a new image
        and, for the large ones, memory of its own: a call to the driver of 0.64 ms where it moves memory, 0.29 ms
        where it doesn't. A trim for an allocation (force) still takes them after two presents */
-    const u32 superseded_before = g_vk.has_pageable && !force ? vk_present_before(1000000000ull, 8)
-                                                               : vk_present_before(0, 2);
-    u64 superseded = vk_rt_reclaim_superseded(superseded_before, ~0ull);
+    const u32 superseded_before =
+        g_vk.has_pageable && !force ? vk_present_before(1000000000ull, 8) : vk_present_before(0, 2);
+    /* the copies of targets no bind asked for lately go with them: made again from their targets */
+    const u32 copy_before = vk_present_before(0, force ? VK_RT_COPY_PRESENTS : VK_RT_COPY_TRIM_PRESENTS);
+    u64 superseded = vk_rt_reclaim_superseded(superseded_before, ~0ull) + rt_copies_reclaim(copy_before, ~0ull);
     const u64 tex_superseded_bytes = vk_tex_reclaim_superseded(superseded_before, ~0ull);
     static const struct {
         u32 ms, presents;
@@ -4091,15 +4650,23 @@ void vk_mem_trim(u64 extra, int force) {
     u64 freed = superseded + tex_superseded_bytes, by[3] = {tex_superseded_bytes, 0, superseded}, working = 0,
         step_big = 0, step_back = 0;
     int short_of = 0;
-    /* first the textures the game has ended, down to the lowest mark: no later frame asks for them */
+    /* Level 1: objects the game has ended (lossless textures/RTs and unmapped own buffers), down to the lowest mark */
     ended_collect();
     {
         const u64 low = budget - 2 * head, left = usage > freed ? usage - freed : 0;
         u64 want = left > low ? left - low : 0;
         if (want < need) want = need;
         /* under the budget's pressure, after two presents: a draw recorded before the object ended may hold one */
-        const u64 got = want ? ended_reclaim(want, vk_present_before(0, 2)) : 0;
-        by[0] += got;
+        const u32 ended_before = vk_present_before(0, 2);
+        u64 rt_ended = 0;
+        u64 got = want ? ended_reclaim(want, ended_before, 0, &rt_ended) : 0;
+        by[0] += got - rt_ended;
+        by[2] += rt_ended;
+        if (got < want) {
+            const u64 b = vk_buf_reclaim_ended(ended_before, want - got);
+            by[1] += b;
+            got += b;
+        }
         freed += got;
     }
     /* then the textures sparse for their levels, a level each, down to the first step's mark: what the steps would
@@ -4112,11 +4679,26 @@ void vk_mem_trim(u64 extra, int force) {
         by[0] += got;
         freed += got;
     }
+    int ended_lossy = 0;
     for (u32 i = 0; i < sizeof steps / sizeof steps[0]; i++) {
         u64 mark = budget - steps[i].mark * (head / 2), left = usage > freed ? usage - freed : 0;
         u64 want = left > mark ? left - mark : 0;
         if (freed < need && want < need - freed) want = need - freed;
         if (!want) continue;
+        if (steps[i].lossy && !ended_lossy) {
+            /* Level 1 before any live lossy surface: ended lossy targets and textures go first */
+            ended_lossy = 1;
+            u64 rt_ended = 0;
+            const u64 eg = ended_reclaim(want, vk_present_before(0, 2), 1, &rt_ended);
+            by[0] += eg - rt_ended;
+            by[2] += rt_ended;
+            freed += eg;
+            if (eg >= want) {
+                short_of = 0;
+                continue;
+            }
+            want -= eg;
+        }
         u32 before = vk_present_before((u64)steps[i].ms * 1000000ull, steps[i].presents);
         int level = steps[i].lossy ? VK_RECLAIM_ANY : VK_RECLAIM_LOSSLESS;
         /* A step for headroom takes no entry of more than twice what it wants: it would free far past its mark, and
@@ -4162,7 +4744,6 @@ void vk_mem_trim(u64 extra, int force) {
         vk_bc1_tight("the caches stay past their budget after a trim");
     else if (working)
         vk_bc1_tight("a trim took textures and targets the last eight presents used");
-    vk_astc_auto_trimmed(usage, snx_astc_trim_left(usage, extra, freed, force), budget, force);
     if (short_of) g_trim_dry = g_vk_present + 1;
     if (force || short_of || (usage > freed ? usage - freed : 0) > budget) g_short_at = g_vk_present + 1;
     g_left_big = step_big;
@@ -4173,6 +4754,10 @@ void vk_mem_trim(u64 extra, int force) {
                  "; left %llu MB of entries over twice what their step wanted and %llu MB of textures the game came "
                  "back for",
                  (unsigned long long)(g_left_big >> 20), (unsigned long long)(g_left_back >> 20));
+    if (force && (!g_census_short.said || g_vk_present - g_census_short.at >= VK_CENSUS_SHORT_PRESENTS)) {
+        g_census_short.said = vk_surf_census_log("an allocation found no memory");
+        g_census_short.at = g_vk_present;
+    }
     if (freed || short_of)
         LOG_LIMIT(20,
                   "vulkan: %llu of %llu MB budgeted in use%s: freed %llu MB of textures, %llu of buffers, %llu of "
