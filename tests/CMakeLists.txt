@@ -59,6 +59,7 @@ if(SNX_TEST_SANITIZERS)
         snx_arm_rt scarletnx-recompiler scarletnx-recompiler-shared
         # the driver, its extraction, the first start's setup, the settings and the build's line
         snx_driver snx_nx_module hactool_lib snx_setup snx_settings snx_settings_runtime snx_build_info
+        snx_c_locale # strtod and snprintf in the C locale, which the settings, the common code and the tests link
         snx-test-build-info
         # the game module ahead of time: its builders and its descriptor
         snx_nx_aot snx_nx_descriptor
@@ -921,9 +922,15 @@ add_library(snx_test_common STATIC "${PROJECT_SOURCE_DIR}/src/common/utilities/c
 snx_test_target(snx_test_common c23)
 target_link_libraries(snx_test_common PUBLIC snx_libdeflate) # a control.nacp's titles in deflate
 target_link_libraries(snx_test_common PUBLIC scarletnx-platform) # the clocks (snx_seconds)
+target_link_libraries(snx_test_common PUBLIC snx_c_locale) # snx_parse_seconds's number
 if(WIN32)
     target_link_libraries(snx_test_common PUBLIC advapi32)
 endif()
+# numbers in the C locale (src/common/utilities/c_locale.c) under a process locale with a decimal comma
+add_executable(snx-test-c-locale c_locale.c)
+snx_test_target(snx-test-c-locale gnu23)
+target_link_libraries(snx-test-c-locale PRIVATE snx_test_common)
+add_test(NAME c_locale COMMAND snx-test-c-locale)
 
 # Run Amberlith's card and report (gui/probe.c)
 add_executable(snx-test-gui-probe gui_probe.c "${PROJECT_SOURCE_DIR}/src/gui/probe.c")
@@ -2711,6 +2718,7 @@ add_test(NAME crash_runtime_thread COMMAND snx-test-crash-runtime-thread)
 
 add_executable(snx-test-ini-deprecated ini_deprecated.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-ini-deprecated gnu23)
+target_link_libraries(snx-test-ini-deprecated PRIVATE snx_c_locale) # ini.c's numbers
 add_test(NAME ini_deprecated COMMAND snx-test-ini-deprecated)
 
 # options.c's TV mode Auto over a faked host power source, a key its .ini gives twice, controls_skin's default as a .ini
@@ -2785,6 +2793,7 @@ add_test(NAME fatal_screen COMMAND snx-test-fatal-screen)
 
 add_executable(snx-test-ini ini.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-ini gnu23)
+target_link_libraries(snx-test-ini PRIVATE snx_c_locale) # ini.c's numbers
 add_test(NAME ini COMMAND snx-test-ini)
 # the settings' names on a command line, each key's with a - for each _ (tools/settingsgen's settings_args.c): sorted,
 # each read back as its key, none a common option's
@@ -3511,7 +3520,7 @@ if(NOT SNX_TOOLS_ONLY)
     add_executable(snx-test-vk-vertex-input vk_vertex_input.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/vertex_input.c"
                    "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c" ${snx_vk_extension_bans_sources})
     snx_test_target(snx-test-vk-vertex-input c23)
-    target_link_libraries(snx-test-vk-vertex-input PRIVATE snx_nx_flags)
+    target_link_libraries(snx-test-vk-vertex-input PRIVATE snx_nx_flags snx_c_locale) # ini.c's numbers
     add_test(NAME vk_vertex_input COMMAND snx-test-vk-vertex-input)
     # gpu_pstate (common/gpu/vk/gpu_pstate.c) against a stand-in kernel, ioctl wrapped at link time, on a stand-in /sys
     # and /dev: its values, auto and on on discrete and integrated GPUs, a level set on the PC, each refusal said
@@ -3571,7 +3580,7 @@ if(NOT SNX_TOOLS_ONLY)
                        "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c" "${volk_SOURCE_DIR}/volk.c")
         set_source_files_properties("${volk_SOURCE_DIR}/volk.c" PROPERTIES COMPILE_OPTIONS "${snx_third_party_flags}")
         snx_test_target(snx-test-vk-bans gnu23)
-        target_link_libraries(snx-test-vk-bans PRIVATE snx_nx_flags snx_vk_common)
+        target_link_libraries(snx-test-vk-bans PRIVATE snx_nx_flags snx_vk_common snx_c_locale) # ini.c's numbers
         add_test(NAME vk_extension_bans COMMAND snx-test-vk-bans)
         # the commands each Vulkan device extension requires (common/gpu/vk/extension_commands.c), with no GPU: the
         # table tools/vkcmdgen generates from the registry, its depends, a stand-in device's check and the hide list
@@ -3744,6 +3753,8 @@ if(SNX_X64)
     snx_test_target(snx-test-sail-x64 gnu23)
     target_include_directories(snx-test-sail-x64 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(snx-test-sail-x64 PRIVATE snx_driver ${CMAKE_DL_LIBS})
+    # its records checked as it makes them (mach.h): a short one's other part unread, every input in its inset
+    target_compile_definitions(snx-test-sail-x64 PRIVATE SGX_CHECK_RECORDS=1)
     snx_decodetree_a64(snx-test-sail-x64)
     snx_sailgen_a64_x64(snx-test-sail-x64)
     if(SNX_QEMU_REF)

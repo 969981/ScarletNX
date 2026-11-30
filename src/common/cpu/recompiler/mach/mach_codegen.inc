@@ -652,7 +652,7 @@ static void machine_target(Unit* u, int op, SgD target) {
     int v = sgx_reg(x, &target);
     SgXIns* i = sgx_append(x, SGX_K_MACHINE);
     i->op = (unsigned char)op;
-    i->in[0] = v;
+    sgx_in(i, 0, v);
     i->fixed[0] = SGX_FN_TARGET;
     i->calls = 1;
 }
@@ -1045,7 +1045,7 @@ static int sys(Unit* u, SnxU32 word) {
             int r = sgx_reg(x, &v);
             SgXIns* i = sgx_append(x, SGX_K_STORE);
             i->w = 64;
-            i->in[0] = r;
+            sgx_in(i, 0, r);
             i->disp = (int)offsetof(CPU, tpidr);
             return 1;
         }
@@ -2075,7 +2075,7 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
                     if ((dead >> k & 1) && g->gpr[k] && !(g->pinned && g->pin[k] >= 0)) {
                         SgXIns* st = sgx_append(x, SGX_K_STORE);
                         st->w = 64;
-                        st->in[0] = g->gpr[k];
+                        sgx_in(st, 0, g->gpr[k]);
                         st->disp = (int)(offsetof(CPU, x) + 8 * (size_t)k);
                     }
                 for (k = 0; k < 32; ++k)
@@ -2089,7 +2089,7 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
                                 if (g->vd[k][h]) {
                                     SgXIns* st = sgx_append(x, SGX_K_STORE);
                                     st->w = 64;
-                                    st->in[0] = g->vd[k][h];
+                                    sgx_in(st, 0, g->vd[k][h]);
                                     st->disp = sgx_vd_offset(k, h);
                                 }
                         }
@@ -2142,11 +2142,11 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
                 SgXIns* st = sgx_append(x, SGX_K_STORE);
                 SgXIns* j;
                 st->w = 64;
-                st->in[0] = v;
+                sgx_in(st, 0, v);
                 st->disp = (int)offsetof(CPU, pc);
                 j = sgx_append(x, SGX_K_MACHINE);
                 j->op = SGX_FN_JTAB;
-                j->in[0] = v;
+                sgx_in(j, 0, v);
                 j->fixed[0] = SGX_FN_TARGET;
                 j->imm = k;
                 j->mclobber = MG_JTAB_CLOBBER;
@@ -2161,7 +2161,7 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
             int v = sgx_reg(x, &t);
             SgXIns* st = sgx_append(x, SGX_K_STORE);
             st->w = 64;
-            st->in[0] = v;
+            sgx_in(st, 0, v);
             st->disp = (int)offsetof(CPU, pc);
             flush(u);
 #ifdef MG_BOUND
@@ -2190,7 +2190,7 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
             int v = sgx_reg(x, &t);
             SgXIns* st = sgx_append(x, SGX_K_STORE);
             st->w = 64;
-            st->in[0] = v;
+            sgx_in(st, 0, v);
             st->disp = (int)offsetof(CPU, pc);
         }
         flush(u);
@@ -2752,7 +2752,6 @@ static void choose_pins(Unit* u, const SnxFunction* f) {
         for (i = 0; i < f->count; ++i) {
             SnxU32 w = 0, vuse = 0, vdef = 0, m;
             SnxU64 wt, use, def;
-            unsigned r;
             if (f->leaders[i]) rd = wr = vrd = vwr = 0, memseen = 0;
             (void)snx_codegen_word((SnxCodegen*)u->codegen, snx_function_address(f, i), &w);
             wt = 1ull << (3 * loop[i]);
@@ -2780,11 +2779,10 @@ static void choose_pins(Unit* u, const SnxFunction* f) {
             for (m = vuse | vdef; m; m &= m - 1) vuses[snx_ctz32(m)] += wt;
             regs_of(w, &use, &def);
             if (use == LIVE_ALL) continue; /* a call, a return, what isn't classified: a flush anyway */
-            for (r = 0; r < 32; ++r) {
-                SnxU32 bit = 1u << r;
-                if ((use >> r & 1) && !(wr & bit) && !(rd & bit)) weight[r] += wt, rd |= bit;
-                if ((def >> r & 1) && !(wr & bit)) weight[r] += wt, wr |= bit;
-            }
+            for (m = (SnxU32)use & ~wr & ~rd; m; m &= m - 1) weight[snx_ctz32(m)] += wt;
+            rd |= (SnxU32)use & ~wr;
+            for (m = (SnxU32)def & ~wr; m; m &= m - 1) weight[snx_ctz32(m)] += wt;
+            wr |= (SnxU32)def;
         }
     }
     nhosts = fixed ? MG_NPINS_FIXED : MG_NPINS;

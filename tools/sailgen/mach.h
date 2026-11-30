@@ -29,6 +29,12 @@
 #ifndef SGX_HAS_VREGS
 #define SGX_HAS_VREGS 1
 #endif
+/* SGX_STORED_FORM: a region that is not a JIT unit's is stored and made again from its stored form before its bytes
+   (sgx_pack, sgx_unpack). 0: the machine's assembler takes the region's records as the passes left them, patched in
+   place, and no stored form is made */
+#ifndef SGX_STORED_FORM
+#define SGX_STORED_FORM 1
+#endif
 /* SGX_STATE_RM: a form's memory operand may be the state's field [base + disp], read as the number a register holds
    (x86-64's r/m). Elsewhere a form's memory operand is guest memory's alone (its bytes in the guest's order, which a
    big-endian host reverses), and sgx_fold_state folds nothing */
@@ -100,44 +106,55 @@ typedef struct {
     unsigned w;
 } SgXTest;
 typedef struct {
+    /* ---- every kind's: what its writer makes (sgx_append), and all the passes read. A selected form, a field's load
+       and store, a flag's instructions and a pin's have nothing past it (sgx_kind_short) ---- */
     unsigned char kind, cc, w, dead;
     unsigned char op; /* SGX_K_MACHINE's kind of instruction */
-    const SgXSel* sel;
+    unsigned char inset; /* the inputs it may have: bit k for in[k], which sgx_in sets with the value. A loop over the
+                            inputs reads these alone, the lowest first; one written past it is not an input to them */
+    signed char mplace;  /* the form's operand that is the memory [in[5] + in[6] + mdisp], -1 for none */
+    unsigned char side;  /* a selected form that changes memory (a guest store): kept though nothing reads it */
+    unsigned char calls; /* the machine's: it calls out (the caller-saved registers are spilled around it) */
+    unsigned char cadd;  /* an addition of the constant cadd_k to in[0] (its flags or not): what sgx_optimize folds
+                            into the next such addition where nothing reads the flags of either */
+    unsigned char mstate; /* the memory operand (mplace) is the state's [base + mdisp], a vector form's or a selected
+                             one's (sgx_fold_state) */
     int def;
     int def2;  /* a call's second result, in RDX */
     int in[SGX_INS_IN]; /* the primitive's inputs (0-3), the zeroed value (4), a memory operand's base and index (5, 6);
                            a cold path's: the value tied (0), the call's arguments (1-5), its tests' limits (6, 7) */
-    long long imm;
-    int disp;
-    signed char mplace; /* the form's operand that is the memory [in[5] + in[6] + mdisp], -1 for none */
-    int mdisp;
-    const char* sym;    /* SGX_K_MACHINE's call of a helper: its name */
-    int flags_from; /* the instruction whose flags a SETCC, STORE_FLAG or cc form reads */
+    const SgXSel* sel;
     const SgXSel* fsel; /* whose map of Arm's flags its flags follow (sel's, or the ANDS candidate of its AND) */
     const SgXSel* alt;  /* the same flags without the result (CMP for SUBS), for a result nothing reads */
-    signed char fixed[SGX_MACHINE_IN]; /* the machine's instructions: the host register in[k] must be in, -1 any */
-    unsigned char side;   /* a selected form that changes memory (a guest store): kept though nothing reads it */
-    unsigned char calls;  /* the machine's: it calls out (the caller-saved registers are spilled around it) */
-    unsigned char cadd; /* an addition of the constant cadd_k to in[0] (its flags or not): what sgx_optimize folds
-                           into the next such addition where nothing reads the flags of either */
+    long long imm;
     long long cadd_k;
+    int disp;
+    int mdisp;
+    int flags_from; /* the instruction whose flags a SETCC, STORE_FLAG or cc form reads */
+    int src;        /* the guest word it was made for: the region's SgX.src then (-1: none of the function's words) */
+    const char* sym; /* SGX_K_MACHINE's call of a helper: its name */
+    /* ---- the machine's, a vector form's, a cold path's and the end's: nothing reads these of another kind, whose
+       writer leaves them as they were where no stored form is made (SGX_STORED_FORM) ---- */
+    signed char fixed[SGX_MACHINE_IN]; /* the machine's instructions: the host register in[k] must be in, -1 any */
     /* SGX_K_VEC: the form; its result's operand (-1 none: a store, a compare), which reads in[vout] first when vtied;
        vzero: the result is made 0 first (PXOR of itself), no input; the memory operand (mplace) is the state's
        [base + mdisp] (mstate), the constant pool's kv (mrip), or guest memory [in[5] + in[6] + mdisp]; vflags: it
        writes the flags (UCOMISS, PTEST); vfold: an AVX twin, whose operand 2 may be memory (sgx_fold_loads) */
-    unsigned mclobber; /* SGX_K_MACHINE's: the host registers it changes besides its results' (SGX_RET, SGX_RET2) */
-    const SgXVForm* vf;
     signed char vout;
-    unsigned char vtied, vzero, mstate, mrip, vflags, vfold;
-    SnxU64 kv[2];
+    unsigned char vtied, vzero, mrip, vflags, vfold;
+    unsigned char jdead; /* SGX_K_MACHINE: a jump, kv[1] and kv[0] what is dead where it goes (sgx_dead_words') */
+    unsigned char mpins; /* SGX_K_MACHINE: a piece with its pins (kv[1], psel, pvdirty, pvsel) */
     /* SGX_K_COLD of sgx_cold_fp: its call reads and writes the state's 32-bit fields at disp (FPCR) and mdisp (FPSR)
        alone (cstate); argument cfpcr - 1 is the field at disp, ckat - 1 the constant imm, both loaded on the cold path
        alone; cw32: the arguments (bits 0-4) and the result (7) of 32 bits in XMM registers; zacc: sgx_cold_fp's (and
        sgx_vcold_warm's, nine bits) */
     unsigned char cstate, cfpcr, ckat, cw32;
-    unsigned short zacc;
     /* and its tests: what kind of, the float in[of], the limit in[limit] (6 or 7, 0 for none), the width */
     unsigned char ntests;
+    unsigned short zacc;
+    unsigned mclobber; /* SGX_K_MACHINE's: the host registers it changes besides its results' (SGX_RET, SGX_RET2) */
+    const SgXVForm* vf;
+    SnxU64 kv[2];
     union {
         struct {
             unsigned char kind, of, limit, w;
@@ -150,13 +167,23 @@ typedef struct {
             SnxU32 pvdirty, pvsel;
         };
     };
-    unsigned char jdead; /* SGX_K_MACHINE: a jump, kv[1] and kv[0] what is dead where it goes (sgx_dead_words') */
-    unsigned char mpins; /* SGX_K_MACHINE: a piece with its pins (kv[1], psel, pvdirty, pvsel) */
     /* a compare whose flags are no fsel's (sgx_cold_cmp's): Arm's flag f (0 N ... 3 V) the AND of the bools (SgB)
        fb[f][0] and fb[f][1] (0: none), condition codes on its flags until those change (then SETcc's registers) */
     int fb[4][2];
-    int src; /* the guest word it was made for: the region's SgX.src then (-1: none of the function's words) */
 } SgXIns;
+/* where the part of the kinds that have one starts */
+#define SGX_INS_SHORT offsetof(SgXIns, fixed)
+/* a kind that is its first part alone: the others' end (RET, UNDEF) and the machine's read fixed[], a vector form
+   and a cold path their own */
+static inline int sgx_kind_short(int kind) {
+    return kind == SGX_K_SEL || kind == SGX_K_LOAD || kind == SGX_K_STORE || kind == SGX_K_STORE_FLAG ||
+           kind == SGX_K_SETCC || kind == SGX_K_PGET || kind == SGX_K_PSET;
+}
+/* in[k] of i is v: the one way an input that is a value is written (one made none is written 0 as it is) */
+static inline void sgx_in(SgXIns* i, int k, int v) {
+    i->in[k] = v;
+    i->inset |= (unsigned char)((v != 0) << k);
+}
 
 typedef struct {
     unsigned char cls;  /* 0 a general-purpose register's, 1 an XMM register's (128 bits) */
@@ -334,11 +361,18 @@ static inline SgXIns* sgx_append(SgX* x, int kind) {
     SgXIns* i;
     if (x->n == SGX_MAXI) sg_fail("a block of too many x86 instructions", x->n, SGX_MAXI);
     i = &x->ins[x->n++];
-    memset(i, 0, sizeof *i);
+    if (!SGX_STORED_FORM && sgx_kind_short(kind)) {
+        memset(i, 0, SGX_INS_SHORT);
+#ifdef SGX_CHECK_RECORDS
+        memset((unsigned char*)i + SGX_INS_SHORT, 0xA5, sizeof *i - SGX_INS_SHORT);
+#endif
+    } else {
+        memset(i, 0, sizeof *i);
+        memset(i->fixed, -1, sizeof i->fixed);
+    }
     i->kind = (unsigned char)kind;
     i->flags_from = -1;
     i->mplace = -1;
-    memset(i->fixed, -1, sizeof i->fixed);
     i->src = x->src;
     return i;
 }
@@ -464,15 +498,15 @@ static inline int sgx_vins(SgX* x, const SgXVForm* f, int out, int tied, const i
     i->vzero = (unsigned char)(tied < 0);
     if (tied < 0) i->vtied = 0;
     i->imm = imm;
-    for (k = 0; k < f->nops && k < 4; ++k) i->in[k] = in ? in[k] : 0;
+    for (k = 0; k < f->nops && k < 4; ++k) sgx_in(i, k, in ? in[k] : 0);
     if (out >= 0 && !i->vtied) i->in[out] = 0;
     if (mode != SGX_VM_NONE) {
         i->mplace = (signed char)memk;
         i->in[memk] = 0;
         i->mdisp = disp;
         if (mode == SGX_VM_GUEST) {
-            i->in[5] = base;
-            i->in[6] = index;
+            sgx_in(i, 5, base);
+            sgx_in(i, 6, index);
         } else if (mode == SGX_VM_STATE)
             i->mstate = 1;
         else {
@@ -604,8 +638,8 @@ static inline int sgx_emit(SgX* x, const SgXSel* s, SgD* in, int nin, unsigned w
     i->w = (unsigned char)w;
     i->flags_from = flags_from;
     i->fsel = s;
-    for (k = 0; k < nin; ++k) i->in[k] = regs[k];
-    i->in[4] = zero;
+    for (k = 0; k < nin; ++k) sgx_in(i, k, regs[k]);
+    sgx_in(i, 4, zero);
     if (s->out >= 0) i->def = sgx_vreg(x, x->n - 1, s->clean_out ? w : 64);
     if (s->flags) x->flags_ins = x->n - 1;
     return i->def;
@@ -624,7 +658,7 @@ static inline void sgx_flags_clobbered(SgX* x) {
             s = sgx_append(x, SGX_K_SETCC);
             s->cc = x->b[i].cc;
             s->flags_from = x->flags_ins;
-            s->in[0] = z;
+            sgx_in(s, 0, z);
             s->def = sgx_vreg(x, x->n - 1, 1);
             x->b[i].kind = SGX_B_REG;
             x->b[i].v = s->def;
@@ -1336,7 +1370,7 @@ static inline SgD sgx_bool_bits(SgX* x, SgB c) {
         SgXIns* s = sgx_append(x, SGX_K_SETCC);
         s->cc = b->cc;
         s->flags_from = b->v;
-        s->in[0] = z;
+        sgx_in(s, 0, z);
         s->def = sgx_vreg(x, x->n - 1, 1);
         b = &x->b[c];
         b->kind = SGX_B_REG;
@@ -1388,8 +1422,8 @@ static inline SgD sgx_cold(SgX* x, SgB c, SgD tied, const char* sym, SgD* args, 
     i->flags_from = from;
     i->sym = sym;
     i->w = (unsigned char)nargs;
-    i->in[0] = t;
-    for (k = 0; k < nargs; ++k) i->in[1 + k] = regs[k];
+    sgx_in(i, 0, t);
+    for (k = 0; k < nargs; ++k) sgx_in(i, 1 + k, regs[k]);
     i->side = 1; /* its call changes FPSR though nothing reads its value */
     i->def = cls ? sgx_xvreg(x, x->n - 1) : sgx_vreg(x, x->n - 1, 64);
     return cls ? sgx_xval(tied.w, i->def) : sgx_val(tied.w, i->def);
@@ -1437,8 +1471,8 @@ static inline SgD sgx_cold_fp(SgX* x, SgB c, SgD tied, const char* sym, SgD* arg
     i->flags_from = from;
     i->sym = sym;
     i->w = (unsigned char)j;
-    i->in[0] = t;
-    for (n = 0; n < j; ++n) i->in[1 + n] = regs[n];
+    sgx_in(i, 0, t);
+    for (n = 0; n < j; ++n) sgx_in(i, 1 + n, regs[n]);
     for (n = 0; n < ntests; ++n) {
         const SgXTest* p = &tests[n];
         int l = 0, seen = 0;
@@ -1449,7 +1483,7 @@ static inline SgD sgx_cold_fp(SgX* x, SgB c, SgD tied, const char* sym, SgD* arg
         if (p->limit)
             for (l = 6; i->in[l] && i->in[l] != p->limit;)
                 if (++l == SGX_INS_IN) sg_fail("a cold path's tests of more than two limits", n, ntests);
-        if (l) i->in[l] = p->limit;
+        if (l) sgx_in(i, l, p->limit);
         i->test[i->ntests].kind = (unsigned char)p->kind;
         i->test[i->ntests].of = (unsigned char)p->of;
         i->test[i->ntests].limit = (unsigned char)l;
@@ -1515,10 +1549,10 @@ static inline int sgx_vcold(SgX* x, SgB c, int tied, const char* sym, int a, int
     i->sym = sym;
     i->vflags = 2;
     i->imm = desc;
-    i->in[0] = tied;
-    i->in[1] = a;
-    i->in[2] = b ? b : a;
-    i->in[3] = d ? d : a;
+    sgx_in(i, 0, tied);
+    sgx_in(i, 1, a);
+    sgx_in(i, 2, b ? b : a);
+    sgx_in(i, 3, d ? d : a);
     i->w = 3;
     i->side = 1;
     i->def = sgx_xvreg(x, x->n - 1);
@@ -1536,7 +1570,7 @@ static inline int sgx_vcold_warm(SgX* x, SgB c, int tied, const char* sym, int a
         i->zacc = (unsigned short)zacc;
         i->disp = fpcr;
         i->mdisp = fpsr;
-        i->in[6] = mask;
+        sgx_in(i, 6, mask);
     }
     return v;
 }
@@ -2268,12 +2302,17 @@ static inline int sgx_state_kept(const SgX* x, int d, int i, int disp) {
    address, the SSE ones only a 16-byte aligned one, which nothing makes the state's V registers */
 static inline void sgx_fold_loads(SgX* x) {
     unsigned char* uses = x->vlive; /* each value's readers, 2 for more than one; sgx_optimize clears it after */
+    int twin = 0;
+    for (int i = 0; i < x->n && !twin; ++i) twin = x->ins[i].kind == SGX_K_VEC && x->ins[i].vfold;
+    if (!twin) return; /* most regions: no reader to count */
     memset(uses, 0, (size_t)x->nv + 1);
     for (int i = 0; i < x->n; ++i) {
         const SgXIns* s = &x->ins[i];
         if (s->dead) continue;
-        for (int k = 0; k < SGX_INS_IN; ++k)
+        for (unsigned left = s->inset; left; left &= left - 1) {
+            const int k = __builtin_ctz(left);
             if (s->in[k] > 0 && s->in[k] < x->nv && uses[s->in[k]] < 2) ++uses[s->in[k]];
+        }
     }
     for (int i = 0; i < x->n; ++i) {
         SgXIns* s = &x->ins[i];
@@ -2372,15 +2411,8 @@ static inline int sgx_state_still(const SgX* x, int a, int b, int disp, unsigned
    still read is left as it was. Backward, so that the flags read after each instruction are known at it */
 static inline void sgx_fold_state(SgX* x) {
     if (!SGX_STATE_RM) return;
-    unsigned char* uses = x->vlive; /* each value's readers, 2 for more than one */
-    int from = x->n;                /* the earliest instruction whose flags one after the current reads */
-    memset(uses, 0, (size_t)x->nv + 1);
-    for (int i = 0; i < x->n; ++i) {
-        const SgXIns* s = &x->ins[i];
-        if (s->dead) continue;
-        for (int k = 0; k < SGX_INS_IN; ++k)
-            if (s->in[k] > 0 && s->in[k] < x->nv && uses[s->in[k]] < 2) ++uses[s->in[k]];
-    }
+    const unsigned char* uses = x->vlive; /* each value's readers, 2 for more than one: sgx_optimize's count */
+    int from = x->n;                      /* the earliest instruction whose flags one after the current reads */
     for (int i = x->n - 1; i >= 0; --i) {
         SgXIns* s = &x->ins[i];
         if (s->dead) continue;
@@ -2390,9 +2422,8 @@ static inline void sgx_fold_state(SgX* x) {
             continue;
         const SgXSel* c = s->sel;
         unsigned count = 0;
-        int lea = 0; /* the table is an addition's, for c its LEA */
-        const SgXSel* table = sgx_siblings(c, &count, !busy, &lea);
-        if (!table) table = c, count = 1; /* c alone */
+        int lea = 0;                /* the table is an addition's, for c its LEA */
+        const SgXSel* table = NULL; /* looked for at the first operand that is a load: most forms have none */
         /* the store of its result, the result's one reader */
         SgXIns* st = NULL;
         if (s->def && uses[s->def] == 1 && s->w == 64) {
@@ -2410,6 +2441,10 @@ static inline void sgx_fold_state(SgX* x) {
             if (d < 0 || d >= i) continue;
             SgXIns* l = &x->ins[d];
             if (l->dead || l->kind != SGX_K_LOAD || l->def != v || l->w != 64) continue;
+            if (!table) {
+                table = sgx_siblings(c, &count, !busy, &lea);
+                if (!table) table = c, count = 1; /* c alone */
+            }
             for (int j = 0; j < 4; ++j)
                 if (j != k && s->in[j]) other = s->in[j];
             /* changed where it is: tied to it, r/m the result's place too, stored back to where it was loaded from */
@@ -2457,9 +2492,22 @@ static inline void sgx_fold_state(SgX* x) {
         }
     }
 }
+/* SGX_CHECK_RECORDS (a test's build): every input a record holds is one its inset names, so no loop over the inputs
+   misses it. With it a short record's other part is filled with 0xA5 where it is made (sgx_append), so that a read
+   of it changes what the test compares */
+static inline void sgx_check_records(const SgX* x) {
+#ifdef SGX_CHECK_RECORDS
+    for (int i = 0; i < x->n; ++i)
+        for (int k = 0; k < SGX_INS_IN; ++k)
+            if (x->ins[i].in[k] && !(x->ins[i].inset >> k & 1)) sg_fail("a record's input its inset lacks", i, k);
+#else
+    (void)x;
+#endif
+}
 static inline void sgx_optimize(SgX* x) {
     unsigned char *vlive = x->vlive, *flive = x->flive; /* the region's part cleared */
-    int i, k;
+    int i, cadds = 0, loads = 0;
+    sgx_check_records(x);
     sgx_fold_loads(x);
     memset(vlive, 0, (size_t)x->nv + 1);
     memset(flive, 0, (size_t)x->n + 1);
@@ -2563,11 +2611,16 @@ static inline void sgx_optimize(SgX* x) {
         }
         x->now = now;
     }
+    /* what is read, backward: a value's readers so far in vlive (2 for more than one, which sgx_fold_state reads), the
+       first of them met its last reader; and whether a load sgx_fold_state could fold is left */
+    for (i = 0; i < x->nv; ++i) x->v[i].last = -1;
+    x->next_call[x->n] = x->n;
     for (i = x->n - 1; i >= 0; --i) {
         SgXIns* s = &x->ins[i];
         int root = s->kind == SGX_K_STORE || s->kind == SGX_K_STORE_FLAG || s->kind == SGX_K_RET || s->kind == SGX_K_UNDEF ||
                    s->kind == SGX_K_MACHINE || s->side;
         int live = !s->dead && (root || (s->def && vlive[s->def]) || flive[i]);
+        x->next_call[i] = live && (s->calls || s->kind == SGX_K_MACHINE) ? i : x->next_call[i + 1];
         if (!live) {
             s->dead = 1;
             continue;
@@ -2593,14 +2646,20 @@ static inline void sgx_optimize(SgX* x) {
                 s->alt = NULL;
             }
         }
-        for (k = 0; k < SGX_INS_IN; ++k)
-            if (s->in[k]) vlive[s->in[k]] = 1;
+        for (unsigned left = s->inset; left; left &= left - 1) {
+            const int k = __builtin_ctz(left), v = s->in[k];
+            if (!v) continue;
+            if (!vlive[v]) x->v[v].last = i;
+            if (vlive[v] < 2) ++vlive[v];
+        }
         if (s->flags_from >= 0) flive[s->flags_from] = 1;
+        cadds += s->cadd != 0;
+        loads += s->kind == SGX_K_LOAD && s->w == 64;
     }
     /* constant additions in a row whose flags nothing reads: x + k1 + k2 is x + (k1 + k2) (ADD #1, ADD #2, SUB #3 is
        one ADD), the first dropped where nothing else reads it. Only here, where what reads the flags is known: an ADDS
        of the sum would set them from the last addition alone */
-    {
+    if (cadds > 1) { /* one folds into another: with fewer than two there is none */
         int changed = 0;
         for (i = 0; i < x->n; ++i) {
             SgXIns* s = &x->ins[i];
@@ -2620,8 +2679,10 @@ static inline void sgx_optimize(SgX* x) {
                    counted on it) */
                 int j, from = s->def, to = p->in[0];
                 for (j = i + 1; j < x->n; ++j)
-                    for (k = 0; k < SGX_INS_IN; ++k)
-                        if (x->ins[j].in[k] == from) x->ins[j].in[k] = to;
+                    for (unsigned left = x->ins[j].inset; left; left &= left - 1) {
+                        const int k = __builtin_ctz(left);
+                        if (x->ins[j].in[k] == from) sgx_in(&x->ins[j], k, to);
+                    }
                 s->dead = 1;
                 changed = 1;
                 continue;
@@ -2633,7 +2694,7 @@ static inline void sgx_optimize(SgX* x) {
                 s->sel = t;
                 s->fsel = t;
                 s->alt = NULL;
-                s->in[0] = p->in[0];
+                sgx_in(s, 0, p->in[0]);
                 s->imm = sum;
                 s->cadd_k = sum;
                 changed = 1;
@@ -2642,27 +2703,31 @@ static inline void sgx_optimize(SgX* x) {
         if (changed) {
             /* what the folds left unread: liveness again */
             memset(vlive, 0, (size_t)x->nv + 1);
+            for (i = 0; i < x->nv; ++i) x->v[i].last = -1;
+            loads = 0;
             for (i = x->n - 1; i >= 0; --i) {
                 SgXIns* s = &x->ins[i];
                 int root = s->kind == SGX_K_STORE || s->kind == SGX_K_STORE_FLAG || s->kind == SGX_K_RET ||
                            s->kind == SGX_K_UNDEF || s->kind == SGX_K_MACHINE || s->side;
+                x->next_call[i] = x->next_call[i + 1];
                 if (s->dead) continue;
                 if (!(root || (s->def && vlive[s->def]) || flive[i])) {
                     s->dead = 1;
                     continue;
                 }
-                for (k = 0; k < SGX_INS_IN; ++k)
-                    if (s->in[k]) vlive[s->in[k]] = 1;
+                if (s->calls || s->kind == SGX_K_MACHINE) x->next_call[i] = i;
+                for (unsigned left = s->inset; left; left &= left - 1) {
+                    const int k = __builtin_ctz(left), v = s->in[k];
+                    if (!v) continue;
+                    if (!vlive[v]) x->v[v].last = i;
+                    if (vlive[v] < 2) ++vlive[v];
+                }
+                loads += s->kind == SGX_K_LOAD && s->w == 64;
             }
         }
     }
-    for (i = 0; i < x->nv; ++i) x->v[i].last = -1;
-    for (i = 0; i < x->n; ++i) {
-        if (x->ins[i].dead) continue;
-        for (k = 0; k < SGX_INS_IN; ++k)
-            if (x->ins[i].in[k]) x->v[x->ins[i].in[k]].last = i;
-    }
-    sgx_fold_state(x);
+    if (loads) sgx_fold_state(x);
+    sgx_check_records(x);
 }
 
 /* the assembler of a function: its bytes, its spill slots ([RSP + 8 * k], the frame the prologue makes and the
@@ -2882,9 +2947,10 @@ static inline int sgx_arg_free(SgXAsm* a, unsigned held) {
 static inline unsigned sgx_inputs_in_regs(SgXAsm* a, int at, unsigned avoid) {
     SgXIns* i = &a->x->ins[at];
     unsigned held = 0;
-    int k;
-    for (k = 0; k < SGX_INS_IN; ++k)
+    for (unsigned left = i->inset; left; left &= left - 1) {
+        const int k = __builtin_ctz(left);
         if (i->in[k]) held |= 1u << sgx_in_reg(a, i->in[k], at, avoid | held);
+    }
     return held;
 }
 
@@ -2898,11 +2964,14 @@ static inline int sgx_pin_inplace(SgXAsm* a, int at, int tv, int def) {
     key = x->v[tv].cls ? SGX_XPIN + x->v[tv].reg : x->v[tv].reg;
     for (j = at + 1; j < x->n && j <= at + 8; ++j) {
         SgXIns* s = &x->ins[j];
-        int k, reads = 0;
+        int reads = 0;
         if (s->dead) continue;
         if (s->kind == SGX_K_PSET) return s->imm == key && s->in[0] == cur;
         if (s->kind == SGX_K_PGET || s->kind == SGX_K_MACHINE || s->kind == SGX_K_UNDEF) return 0;
-        for (k = 0; k < SGX_INS_IN; ++k) reads += s->in[k] == cur;
+        for (unsigned left = s->inset; left; left &= left - 1) {
+            const int k = __builtin_ctz(left);
+            reads += s->in[k] == cur;
+        }
         if (!reads) continue;
         if (x->v[cur].last != j || reads != 1) return 0;
         if (s->kind == SGX_K_COLD && s->in[0] == cur) cur = s->def;
@@ -2922,7 +2991,7 @@ static inline int sgx_pin_target(SgXAsm* a, int at, int def, int cls) {
     if (!def) return -1;
     for (j = at + 1; j < x->n && j <= at + 8; ++j) {
         SgXIns* s = &x->ins[j];
-        int k, reads = 0;
+        int reads = 0;
         if (s->dead) continue;
         if (s->kind == SGX_K_PSET) {
             int p = (int)(s->imm >= SGX_XPIN ? s->imm - SGX_XPIN : s->imm), o;
@@ -2932,7 +3001,10 @@ static inline int sgx_pin_target(SgXAsm* a, int at, int def, int cls) {
             return p;
         }
         if (s->kind == SGX_K_PGET || s->kind == SGX_K_MACHINE || s->kind == SGX_K_UNDEF) return -1;
-        for (k = 0; k < SGX_INS_IN; ++k) reads += s->in[k] == cur;
+        for (unsigned left = s->inset; left; left &= left - 1) {
+            const int k = __builtin_ctz(left);
+            reads += s->in[k] == cur;
+        }
         if (!reads) continue;
         if (x->v[cur].last != j || reads != 1) return -1;
         if (s->kind == SGX_K_COLD && s->in[0] == cur) cur = s->def;
@@ -2946,9 +3018,10 @@ static inline int sgx_pin_target(SgXAsm* a, int at, int def, int cls) {
 /* the register an input k of instruction at is in, or -1 */
 static inline int sgx_any_input_in(SgXAsm* a, int at, int reg, int cls, int except) {
     SgXIns* i = &a->x->ins[at];
-    int k;
-    for (k = 0; k < SGX_INS_IN; ++k)
+    for (unsigned left = i->inset; left; left &= left - 1) {
+        const int k = __builtin_ctz(left);
         if (k != except && i->in[k] && a->x->v[i->in[k]].reg == reg && a->x->v[i->in[k]].cls == cls) return 1;
+    }
     return 0;
 }
 static inline void sgx_assemble_sel(SgXAsm* a, int at) {
@@ -3504,7 +3577,7 @@ static inline void sgx_unpack(SgX* x, const unsigned char* c) {
         if (map >> SGX_PK_IN & 1) {
             sgx_un_raw(&c, &which, 1);
             for (k = 0; k < SGX_INS_IN; ++k)
-                if (which >> k & 1) s->in[k] = ref - (int)sgx_un_s(&c);
+                if (which >> k & 1) sgx_in(s, k, ref - (int)sgx_un_s(&c));
         }
         if (map >> SGX_PK_IMM & 1) s->imm = sgx_un_s(&c);
         if (map >> SGX_PK_DISP & 1) s->disp = (int)sgx_un_s(&c);
@@ -3600,17 +3673,22 @@ static inline void sgx_assemble_region(SgXAsm* a, SgX* x) {
         ++x->seen.kind[kind];
     }
     if (!x->direct) {
-        /* the region as it would be held: stored, and made again from its stored form alone before its bytes */
-        x->pack.n = 0;
-        x->seen.packed += sgx_pack(x);
         ++x->seen.regions;
-        sgx_unpack(x, x->pack.p);
+        if (SGX_STORED_FORM) {
+            /* the region as it would be held: stored, and made again from its stored form alone before its bytes */
+            x->pack.n = 0;
+            x->seen.packed += sgx_pack(x);
+            sgx_unpack(x, x->pack.p);
+        }
     }
     const size_t region_at = b->n;
-    a->next_call = x->next_call;
-    a->next_call[x->n] = x->n;
-    for (i = x->n - 1; i >= 0; --i)
-        a->next_call[i] = !x->ins[i].dead && (x->ins[i].calls || x->ins[i].kind == SGX_K_MACHINE) ? i : a->next_call[i + 1];
+    a->next_call = x->next_call; /* sgx_optimize's liveness made it; a region made again from its stored form here */
+    if (SGX_STORED_FORM) {
+        a->next_call[x->n] = x->n;
+        for (i = x->n - 1; i >= 0; --i)
+            a->next_call[i] =
+                !x->ins[i].dead && (x->ins[i].calls || x->ins[i].kind == SGX_K_MACHINE) ? i : a->next_call[i + 1];
+    }
     for (i = 0; i < x->n; ++i) {
         SgXIns* s = &x->ins[i];
         unsigned char r[SGX_MACHINE_IN] = {0};
@@ -3696,6 +3774,7 @@ static inline void sgx_assemble_region(SgXAsm* a, SgX* x) {
             /* the machine's: its inputs in their fixed registers (imm's mask: in[k] wants host register fixed[k]),
                the caller-saved ones spilled first where it calls out */
             unsigned held = 0;
+            const unsigned regs = SGX_NREG < 32 ? (1u << SGX_NREG) - 1 : ~0u; /* the registers the masks below name */
             if (s->calls) {
                 /* a call: everything in a register spilled to its home (the call changes the caller-saved ones, and
                    its arguments' registers may hold one another's values), then each argument loaded from its home
@@ -3760,22 +3839,24 @@ static inline void sgx_assemble_region(SgXAsm* a, SgX* x) {
             {
                 unsigned clob = s->mclobber | (s->def ? 1u << SGX_RET : 0) | (s->def2 ? 1u << SGX_RET2 : 0);
                 sgx_fixed_writes(a, i, clob, 0);
-                for (k = 0; k < SGX_NREG; ++k)
-                    if (((clob >> k) & 1) && a->owner[k] > 0) {
-                        /* read after: copied elsewhere (an input there is still there for the instruction to read) */
-                        if (x->v[a->owner[k]].last > i) sgx_evict(a, k, i, held | clob);
-                        else if (!((held >> k) & 1)) {
-                            x->v[a->owner[k]].reg = -1;
-                            a->owner[k] = 0;
-                        }
+                for (unsigned m = clob & regs; m; m &= m - 1) {
+                    k = __builtin_ctz(m);
+                    if (a->owner[k] <= 0) continue;
+                    /* read after: copied elsewhere (an input there is still there for the instruction to read) */
+                    if (x->v[a->owner[k]].last > i)
+                        sgx_evict(a, k, i, held | clob);
+                    else if (!((held >> k) & 1)) {
+                        x->v[a->owner[k]].reg = -1;
+                        a->owner[k] = 0;
                     }
+                }
             }
             sgx_machine_ins(a, i, r);
-            for (k = 0; k < SGX_NREG; ++k)
-                if ((s->mclobber >> k) & 1) {
-                    if (a->owner[k] > 0) x->v[a->owner[k]].reg = -1;
-                    a->owner[k] = 0;
-                }
+            for (unsigned m = s->mclobber & regs; m; m &= m - 1) {
+                k = __builtin_ctz(m);
+                if (a->owner[k] > 0) x->v[a->owner[k]].reg = -1;
+                a->owner[k] = 0;
+            }
             for (k = 0; k < SGX_NREG; ++k)
                 if (a->owner[k] == -1 || (s->calls && (SGX_CALLER_SAVED & (1u << k)))) {
                     if (a->owner[k] > 0) x->v[a->owner[k]].reg = -1;
@@ -3832,7 +3913,7 @@ static inline SgD sgx_nzcv_bits(SgX* x, int ins) {
                 SgXIns* s = sgx_append(x, SGX_K_SETCC);
                 s->cc = (unsigned char)cc;
                 s->flags_from = ins;
-                s->in[0] = z;
+                sgx_in(s, 0, z);
                 s->def = sgx_vreg(x, x->n - 1, 1);
                 bits[f] = s->def;
             }

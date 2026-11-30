@@ -280,18 +280,22 @@ static void pins_of(Unit* u, SgXBuf* b, int store, int caller) {
     if (!u->pinned || (caller && win64(u))) return;
     if (u->mempin >= 0 && !store && (!caller || u->mempin == 10 || u->mempin == 11)) {
         int p = u->mempin; /* mov p, [rbx + mem]: read-only, never stored */
-        sgx_byte(b, (unsigned char)(0x48 | (p >> 3) << 2));
-        sgx_byte(b, 0x8B);
-        sgx_byte(b, (unsigned char)(0x83 | (p & 7) << 3));
+        const unsigned char mov[3] = {(unsigned char)(0x48 | (p >> 3) << 2), 0x8B,
+                                      (unsigned char)(0x83 | (p & 7) << 3)};
+        sgx_put(b, mov, 3);
         sgx_imm(b, (long long)offsetof(CPU, mem), 4);
     }
-    for (n = 0; n < 32; ++n) {
+    /* the registers one of the two masks names, the lowest first: the others have nothing here */
+    const SnxU32 general = (SnxU32)(store ? u->pin_wr & u->cur_dirty : u->pin_sel);
+    const SnxU32 vector = store ? u->vpin_wr & u->vcur_dirty : u->vpin_sel;
+    for (SnxU32 left = general | vector; left; left &= left - 1) {
+        n = (int)snx_ctz32(left);
         if (u->pin[n] >= 0 && (!caller || u->pin[n] == 10 || u->pin[n] == 11) &&
             (store ? (u->pin_wr & u->cur_dirty) >> n & 1 : u->pin_sel >> n & 1)) {
             int p = u->pin[n];
-            sgx_byte(b, (unsigned char)(0x48 | (p >> 3) << 2));
-            sgx_byte(b, store ? 0x89 : 0x8B);
-            sgx_byte(b, (unsigned char)(0x83 | (p & 7) << 3)); /* [rbx + disp32] */
+            const unsigned char mov[3] = {(unsigned char)(0x48 | (p >> 3) << 2), store ? 0x89 : 0x8B,
+                                          (unsigned char)(0x83 | (p & 7) << 3)}; /* [rbx + disp32] */
+            sgx_put(b, mov, 3);
             sgx_imm(b, (long long)(offsetof(CPU, x) + 8 * (size_t)n), 4);
         }
         if (u->vpin[n] >= 0 && (store ? (u->vpin_wr & u->vcur_dirty) >> n & 1 : u->vpin_sel >> n & 1)) {
