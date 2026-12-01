@@ -582,6 +582,28 @@ host's own (FEAT_CRC32) or the exact helper, the barriers the guest's (DMB ISH, 
 after it and a release store DMB ISH around it, and the ABI (AAPCS64: the state in X19, the frame below the saved X29,
 X30, X19 and X20; X16 and X17 the assembler's). It builds on any host: the code it writes is arm64's.
 
+A guest function compares the target it is entered with (X1) with its start before its frame, in words its address
+alone decides (MOVZ and MOVKs of X16, CMP, B.EQ over a B to another target's way), so a call of one of the program's
+functions at its start comes in past them and gives no target: the unit's own BL goes there, and a call of another
+unit's function is a relocation with that many bytes for its addend (`mach_codegen.inc`'s `past_check`,
+`arm64_codegen.c`'s `mg_entry_at`; `arm64_entry_code`). A JIT unit's call out of it, a call through a slot and
+Windows' functions, whose check stays past the prologue, give the target as before.
+
+A guest's access is LDR or STR at [base, register] or at [base, #displacement], never both: where an access has a
+register and a displacement, guest memory's base plus the register is one ADD a region (`SGX_MEM_INDEX_OR_DISP`,
+`mach_a64.h`'s `sgx_base`), and every access of that register in the region is then one instruction at its own
+displacement (`arm64_access_code`).
+
+AAPCS64 keeps no flag across a call, so a function stores NZCV to the state at a call, a return or a branch out of
+it only where the program reads the flags there: before its units are made, one pass over its functions
+(`mach_codegen.inc`'s `mach_flag_reads`, `SnxNativeOptions.flag_reads`) marks those that read the flags from their
+start before writing them, whose callers keep them, and those a call of which is followed by such a read, whose
+returns keep them; a call or a branch through a register keeps them where any function is marked the first way.
+Two things are the ABI's word alone: a function that writes no flag on some way through it does not hand its
+caller's back, and a read after a call through a register, or of a function outside the program (another module's,
+the run-time compiler's, which is given no marks and stores every flag), finds the last flags stored; the pass counts
+those calls (`snx_arm64_flag_reads`' sites; `arm64_flags_code`).
+
 Windows on Arm's convention is AAPCS64 too, with X18 the system's (no value's here), so the code for it
 (`SNX_ARM64_F_WIN`) is the same words but for a guest function's frame (`arm64_codegen.c`): there its spill slots are
 below the saved registers, a SUB of SP after the prologue's last save, the form the unwinder reads; elsewhere above
