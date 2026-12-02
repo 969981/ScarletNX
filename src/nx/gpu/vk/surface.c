@@ -316,7 +316,7 @@ static void surf_changed(u64 gva) {
     atomic_fetch_add_explicit(&g_vk_surf_epoch, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_surf_bucket_epoch[hkey(gva)], 1, memory_order_release);
     /* item 7b's events: a surface made or freed changes no texel, its draws do (vk_rt_drawn), so its first byte alone */
-    if (g_settings.texture_events_shadow && !(gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, gva, 1);
+    if (addr_gens_tex_events() && !(gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, gva, 1);
 }
 void vk_surf_changed(u64 gva) { surf_changed(gva); }
 /* The memo of vk_rt_note_read for draw_batches=2, one for each draw thread. A second read of a surface in the same
@@ -326,8 +326,10 @@ void vk_surf_changed(u64 gva) { surf_changed(gva); }
    back. A surface made, freed or moved moves g_vk_surf_epoch. So a hit takes no lock */
 static _Atomic u32 g_note_epoch;
 static void note_changed(void) { atomic_fetch_add_explicit(&g_note_epoch, 1, memory_order_release); }
-#define NOTE_MEMO 64
-/* by draw thread (vk_render_slot), not thread-local: every thread's thread-local storage comes out of its stack on
+#define NOTE_BITS 9
+#define NOTE_MEMO (1u << NOTE_BITS)
+/* 512 slots: with 64, one game's world missed 900 of its 38,000 reads a present for another surface in the slot.
+   By draw thread (vk_render_slot), not thread-local: every thread's thread-local storage comes out of its stack on
    glibc (tests/runtime_tls.py), and only the draw threads use it. The prep thread keeps none (gpu_spec) */
 typedef struct {
     const Surf* s;
@@ -335,7 +337,7 @@ typedef struct {
     u32 present, epoch, surf_epoch;
 } NoteMemo;
 static NoteMemo g_note[VK_RC_SLOTS][NOTE_MEMO];
-static u32 note_at(const Surf* s) { return (u32)(((uintptr_t)s >> 6 ^ (uintptr_t)s >> 12) & (NOTE_MEMO - 1)); }
+static u32 note_at(const Surf* s) { return (u32)(((uintptr_t)s >> 4) * 0x9E3779B97F4A7C15ull >> (64 - NOTE_BITS)); }
 static void note_keep(const Surf* s, u64 gen) {
     if (!vk_share_on() || gpu_spec()) return;
     g_note[vk_render_slot()][note_at(s)] =
@@ -1541,13 +1543,22 @@ u32 vk_surf_gen_now(void) { return g_surf_gen; }
    it was bound, and found the targets it had copied already: most of its searches in one game */
 static u64 g_take_gen = 1;
 u64 vk_rt_take_gen(void) { return g_take_gen; }
+/* the count moved for target s, whose range starts at gva (its own address before a park sets the top bit): the
+   range's generation too (ADDR_GENS_TAKE). Without it, a texture searched again after any target anywhere changed,
+   which was half of the searches' 13 million calls in 100 s of one game's open world */
+static void take_moved(const Surf* s, u64 gva) {
+    g_take_gen++;
+    addr_gens_bump(ADDR_GENS_TAKE, gva & ~(1ull << 63), rt_bytes(s));
+}
 static void take_changed(Surf* s) {
     if (!s->take_seen) return;
     s->take_seen = 0;
-    g_take_gen++;
+    take_moved(s, s->in_drawn ? s->drawn_from : s->gva);
 }
 void vk_surf_wrote(Surf* s) {
-    /* item 7b's events: its pixels changed, by a draw or a copy, blit or pack into it */
+    /* item 7b's events in shadow: its pixels changed, by a draw or a copy, blit or pack into it. A kept texture
+       (render.c tex_events) asks its own write generation and the take count over it instead, as its check does: a
+       bump over a whole target at each draw cost 500 ns a draw */
     if (g_settings.texture_events_shadow && !(s->gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, s->gva, rt_bytes(s));
     vk_shared_note(3);
     take_changed(s);
@@ -3285,13 +3296,13 @@ static Surf* rt_create_(u64 gva, u32 w, u32 h, u32 fmt, u32 tile, int depth, u32
             rt_pages(s, -1);
             rtx_del(gva);
             s->gva = gva | 1ull << 63;
-            g_take_gen++;
+            take_moved(s, gva);
             g_parked++;
             surf_changed(gva);
         }
     if (parked) {
         parked->gva = gva;
-        g_take_gen++;
+        take_moved(parked, gva);
         rtx_add(parked);
         g_parked--;
         surf_changed(gva);
@@ -3758,7 +3769,7 @@ static u32 rt_own_runs(const Surf* s, u64 size, u64 run[][2], u32 max) {
     return n;
 }
 void vk_rt_drawn(Surf* s) {
-    /* item 7b's events: what a texture over the target's memory should show changed */
+    /* item 7b's events in shadow: what a texture over the target's memory should show changed (vk_surf_wrote) */
     if (g_settings.texture_events_shadow && !(s->gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, s->gva, rt_bytes(s));
     take_changed(s);
     linear_note(s);
@@ -3794,7 +3805,7 @@ void vk_rt_drawn(Surf* s) {
     g_drawn[at] = s;
     g_ndrawn++;
     s->in_drawn = 1;
-    g_take_gen++;
+    take_moved(s, s->drawn_from);
     pend_add_va(&g_drawn_pages, s->drawn_from, 1, 1);
 }
 void vk_rt_drawn_full(Surf* s) {
@@ -3877,7 +3888,7 @@ static void surf_free(Surf* s) {
     if (s->gva >> 63) g_parked--;
     linear_drop(s);
     if (s->in_drawn) {
-        g_take_gen++;
+        take_moved(s, s->drawn_from);
         int i = drawn_lower(s->drawn_from);
         while (i < g_ndrawn && g_drawn[i] != s) i++;
         if (i < g_ndrawn) {

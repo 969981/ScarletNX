@@ -760,7 +760,12 @@ static int mem_model(void) {
    (dear): a dma-buf's import costs a submission about a microsecond, where amdgpu faults in a host pointer's pages
    again at each. On a Steam Deck a submission took 20 us with 192 MB in three dma-bufs, 346 us with it in 48 host
    pointers, and one game's race held about 180 MB of imports, its recording thread 87% in the kernel */
-int vk_uma_way(int want, int how, int model, int has_import, int has_ahb, int has_dmabuf, int dear, int host_discrete) {
+/* RenderDoc in the process (capture): its replay gives each allocation the device address it had at the capture, which
+   a dma-buf the GPU imported can't take back (RADV: VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS), so auto doesn't move
+   guest memory into them and the capture replays; vk_memory=2 and uma_memory=2 still move, and vk_uma_choose says so */
+int vk_uma_way(int want, int how, int model, int has_import, int has_ahb, int has_dmabuf, int dear, int host_discrete,
+               int capture) {
+    if (capture && want == 0 && how == 0) has_dmabuf = 0;
     /* auto reads in place on a device that shares memory, and on a discrete one through dma-bufs where host imports are
        dear: there an import of a host pointer cost a game's race about 258 ms, and froze its boot for 45 s. And on a
        discrete GPU with host imports where the mirror can be (host_discrete, vk_uma_choose): what the GPU only reads
@@ -813,7 +818,16 @@ int vk_uma_choose(int has_import, int has_ahb, int has_placed, int has_dmabuf) {
     /* a region holds whole windows: a dma-buf that can't hold one is none */
     u64 dmabuf_max = has_dmabuf && (g_vk.mem_model == VK_MEM_UMA || dear) ? plat_dmabuf_limit() : 0;
     int can_dmabuf = dmabuf_max >= UMA_WINDOW && dmabuf_importable();
-    with = vk_uma_way(want, how, g_vk.mem_model, has_import, has_ahb, can_dmabuf, dear, host_discrete());
+    const int capture = vk_renderdoc_capture(0);
+    with = vk_uma_way(want, how, g_vk.mem_model, has_import, has_ahb, can_dmabuf, dear, host_discrete(), capture);
+    if (capture && with == VK_UMA_WITH_DMABUF)
+        WARN("vulkan: RenderDoc is in the process, and guest memory moves into dma-bufs the GPU imports (vk_memory=%d, "
+             "uma_memory=%d), whose device addresses its replay can't give back: a capture of this run won't replay; "
+             "vk_memory=1, or vk_memory=0 with uma_memory=0, copies it while RenderDoc is in\n",
+             want, how);
+    else if (capture && want == 0 && how == 0 && can_dmabuf && dear)
+        LOG("vulkan: RenderDoc is in the process, whose replay can't give a dma-buf the GPU imported its device "
+            "address back: guest memory is copied, not moved into dma-bufs (vk_memory=auto), so a capture replays\n");
     int ahb_held = with == VK_UMA_WITH_NONE && how == 0 && want == 0 && g_vk.mem_model == VK_MEM_UMA && has_ahb;
     g_vk.mem_path = with == VK_UMA_WITH_NONE ? VK_MEM_PATH_COPY : VK_MEM_PATH_UMA;
     if (with == VK_UMA_WITH_NONE && !ahb_held && (want == 2 || (want == 0 && g_vk.mem_model == VK_MEM_UMA))) {
@@ -1087,7 +1101,7 @@ static u32 imp_find(u64 cpu) {
 }
 /* whether the buffers over guest memory and their memory take device addresses: descriptor buffers name them by
    address, and SM86 programs read global memory by address (gbuf_address) */
-static int guest_addresses(void) { return g_vk.has_descriptor_buffers || g_vk.has_gbuf_address; }
+static int guest_addresses(void) { return g_vk.has_descriptor_buffers || g_vk.has_gbuf_address || g_vk.cb_bda; }
 /* what a buffer over guest memory is bound as: what the staging ring's buffers are (cmd.c), as callers bind either,
    written in place and published into too */
 static VkBufferUsageFlags guest_usage(void) {
@@ -1893,7 +1907,27 @@ static void read_in(const Rgn* r, u64 cpu, u64 len, int ordered, VkBuffer* buf, 
     if (ordered) order(cpu, len, 0, 1);
     note_read(cpu, len);
 }
+/* [cpu, cpu + len) of region r, which holds it with no blk page, bound for a read in place, and what holds it in h */
+static int read_at_in(Rgn* r, u64 cpu, u64 len, u64 align, VkBuffer* buf, u64* off, VkUmaHold* h) {
+    const u32 rid = (u32)(r - g_uma.rg);
+    if ((cpu - r->cpu) % (align ? align : 1)) {
+        t_us.fast_miss[UMA_FAST_ALIGN]++;
+        return 0;
+    }
+    if (!rgn_bound(r, rid)) { /* no Imp or Chunk holds it: going */
+        t_us.fast_miss[UMA_FAST_DEAD]++;
+        return 0;
+    }
+    t_us.fast_hits++;
+    read_in(r, cpu, len, 1, buf, off);
+    *h = (VkUmaHold){.cpu = cpu, .gen = r->gen, .bgen = r->bgen, .rid = rid};
+    return 1;
+}
 int vk_uma_read(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
+    VkUmaHold h;
+    return vk_uma_read_at(gva, len, align, buf, off, &h);
+}
+int vk_uma_read_at(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off, VkUmaHold* h) {
     if (!len) return 0;
     /* a region whose pages are other pages now goes first, in the old chain's bind (drop_dead) */
     if (atomic_load_explicit(&g_uma.any_dead, memory_order_acquire)) {
@@ -1923,19 +1957,52 @@ int vk_uma_read(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
         }
         *m = (UmaMemo){.gva = gva, .len = len, .cpu = cpu, .gen = r->gen, .bgen = r->bgen, .map_gen = mg, .rid = rid};
     }
-    const u32 rid = (u32)(r - g_uma.rg);
-    if ((cpu - r->cpu) % (align ? align : 1)) {
-        t_us.fast_miss[UMA_FAST_ALIGN]++;
-        return 0;
-    }
-    if (!rgn_bound(r, rid)) { /* no Imp or Chunk holds it: going */
+    return read_at_in(r, cpu, len, align, buf, off, h);
+}
+int vk_uma_read_cpu_at(u64 cpu, u64 len, u64 align, VkBuffer* buf, u64* off, VkUmaHold* h) {
+    if (!len || !cpu) return 0;
+    if (atomic_load_explicit(&g_uma.any_dead, memory_order_acquire)) {
         t_us.fast_miss[UMA_FAST_DEAD]++;
         return 0;
     }
-    t_us.fast_hits++;
-    read_in(r, cpu, len, 1, buf, off);
+    const u32 rid = rid_at(cpu);
+    Rgn* r = rid ? &g_uma.rg[rid] : NULL;
+    const int why = !r                              ? UMA_FAST_NONE
+                    : cpu + len > r->cpu + r->size ? UMA_FAST_EDGE
+                    : rg_blk(r, cpu, len)          ? UMA_FAST_BLK
+                                                   : -1;
+    if (why >= 0) {
+        t_us.fast_miss[why]++;
+        return 0;
+    }
+    return read_at_in(r, cpu, len, align, buf, off, h);
+}
+int vk_uma_hold_check(VkUmaHold* h, u64 len) {
+    const Rgn* r = h->rid && h->rid <= g_uma.nrg ? &g_uma.rg[h->rid] : NULL; /* the slots in use are 1 to nrg */
+    if (!r || !r->live || r->gen != h->gen) return 0;
+    if (r->bgen != h->bgen) {
+        if (rg_blk(r, h->cpu, len)) return 0;
+        h->bgen = r->bgen;
+    }
     return 1;
 }
+u64 vk_uma_region_clock(void) { return g_uma.clock; }
+/* each part only grows, so the sum stays the same while every part does, and moves when one does */
+u64 vk_uma_slot_clock(void) {
+    if (atomic_load_explicit(&g_uma.any_dead, memory_order_acquire)) return 0;
+    return (u64)vk_buf_map_gen() + 1;
+}
+u64 vk_uma_barrier_no(void) { return g_uma.barrier_no; }
+int vk_uma_restamp(VkUmaHold* h, u64 len) {
+    if (!vk_uma_hold_check(h, len)) return 0;
+    Rgn* r = &g_uma.rg[h->rid];
+    if (!rgn_bound(r, h->rid)) return 0;
+    VkBuffer b;
+    u64 o;
+    read_in(r, h->cpu, len, 1, &b, &o);
+    return 1;
+}
+int vk_uma_written_since_barrier(u64 cpu, u64 len) { return st_since(UMA_WSEQ, cpu, len, g_uma.barrier_no); }
 int vk_uma_read_cpu(u64 cpu, u64 len, u64 align, int ordered, VkBuffer* buf, u64* off) {
     if (!len || atomic_load_explicit(&g_uma.any_dead, memory_order_acquire)) return 0;
     const u32 rid = rid_at(cpu);
@@ -2401,6 +2468,7 @@ static void hz_old(u64 cpu, u64 len) { write_pages_stamp(&g_uma.live, cpu, len, 
 static void gpu_wrote(u64 cpu, u64 n) {
     u64 done = atomic_load_explicit(&g_uma.hz_done, memory_order_relaxed), dummy;
     if (!n) return;
+    vk_mirror_runtime_wrote(cpu, n); /* its pages go with the mirror's next sync */
     /* the LIVE stamps of the regions there, under lk (their tables go only under it), when a region holds a window
        of it or one that went may still. A stamp stored as this reads it may be missed: its submit is one the write
        did not need to wait for */

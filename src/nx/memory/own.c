@@ -54,10 +54,14 @@
 #include "snx_settings.h"
 
 OwnState g_own = {.lk = PMUTEX_INIT, .trap_lk = PMUTEX_INIT};
+static _Atomic u64 g_own_adds; /* own_adds */
 /* this thread lets go of the producer's lock in a landing that goes on without it (land_pages, land_start) */
 static _Thread_local int t_own_window;
-#define OWN_REGION_SHIFT 22 /* the 4 MB regions of g_own.region */
+#define OWN_REGION_SHIFT 16 /* the 64 KiB regions of g_own.region (OwnState.region) */
 static void cover_nl(const Own* o, u32 d) {
+    if (d == 1) /* pages the GPU owns now: own_gen moves (render.c's slots ask their own pages then) */
+        atomic_store_explicit(&g_own.gen, atomic_load_explicit(&g_own.gen, memory_order_relaxed) + 1,
+                              memory_order_release);
     if (!g_own.region || o->hi <= o->lo) return;
     for (u64 r = o->lo >> OWN_REGION_SHIFT, e = (o->hi - 1) >> OWN_REGION_SHIFT; r <= e && r < g_own.nregion; r++)
         atomic_fetch_add_explicit(&g_own.region[r], d, memory_order_release);
@@ -208,6 +212,7 @@ static void insert_nl(u32 i, const Own* o) {
     cover_nl(o, 1);
     atomic_store_explicit(&g_own.nown, atomic_load_explicit(&g_own.nown, memory_order_relaxed) + 1,
                           memory_order_release);
+    atomic_fetch_add_explicit(&g_own_adds, 1, memory_order_release);
 }
 static int page_owned_nl(u64 page) {
     u32 i = first_after_nl(page);
@@ -378,6 +383,7 @@ static void own_replace(u64 lo, u64 hi, const Own* nw, u32 n, ResList* rel) {
                 sizeof *g_own.ent * (size_t)(atomic_load_explicit(&g_own.nown, memory_order_relaxed) - to));
     atomic_store_explicit(&g_own.nown, atomic_load_explicit(&g_own.nown, memory_order_relaxed) - removed + added,
                           memory_order_release);
+    if (added) atomic_fetch_add_explicit(&g_own_adds, 1, memory_order_release);
     for (u32 k = 0; k < n; k++) {
         g_own.ent[from + k] = nw[k];
         cover_nl(&nw[k], 1);
@@ -1006,6 +1012,7 @@ int own_begin(u64 addr, u64 size, void* res, u64 res_off) {
     return 0;
 }
 
+u64 own_adds(void) { return atomic_load_explicit(&g_own_adds, memory_order_acquire); }
 u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) {
     u64 end = addr + size;
     u32 i, n = 0;
@@ -1382,6 +1389,7 @@ void own_drop(u64 addr, u64 size) {
     if (g_own.hooks.dropped) g_own.hooks.dropped(lo, hi - lo);
     res_release(&rel);
 }
+u64 own_gen(void) { return atomic_load_explicit(&g_own.gen, memory_order_acquire); }
 u64 own_landings(void) { return atomic_load_explicit(&g_own.lands, memory_order_relaxed); }
 u64 own_faults(void) { return atomic_load_explicit(&g_own.faults, memory_order_relaxed); }
 u64 own_land_bytes(void) { return atomic_load_explicit(&g_own.land_bytes, memory_order_relaxed); }

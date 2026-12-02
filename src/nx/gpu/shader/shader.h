@@ -323,7 +323,10 @@ typedef struct {
     u32 spec;          /* the specialization constants the module declares: bit SH_SPEC_ of each */
     /* the program adds each bank's window offset from push constants to its constant buffer reads (cb_windows) */
     u32 cb_window;
-    /* and it reads 0 past each windowed bank's guest size, from its per-draw block (ShCaps.cb_sizes) */
+    /* the program reads its constant buffers through its stage's table of addresses (ShCaps.cb_bda) */
+    u32 cb_bda;
+    /* and it reads 0 past each windowed bank's guest size, from its per-draw block (ShCaps.cb_sizes): 1, or 2 where it
+       reads those banks by device address from their bases in the block, not through windows (ShCaps.cb_address) */
     u32 cb_sizes;
     /* the program reads its plain texture slots through the texture table (ShCaps.tex_table): slot i's word,
        view slot | sampler slot << SNX_TABLE_SAMPLER_SHIFT, is word i of its words (SNX_VKB_TEXWORDS) */
@@ -351,6 +354,10 @@ enum {
     SH_SPEC_LOWER_LEFT,
     /* 1 when a point sprite's T runs against PointCoord's (the sprite's origin and the window's, vk/render.c) */
     SH_SPEC_SPRITE_FLIP,
+    /* 1 when the fragment program's block comes from the vertex program at SH_DRAW_INDEX_LOCATION (draw_index). A
+       vertex program declares no constant, and its bit of ShaderInfo.spec says that it writes the block's place there:
+       only a pipeline with such a vertex program gives the fragment program 1 */
+    SH_SPEC_DRAW_VARYING,
     SH_SPEC_COUNT
 };
 #define SH_SPEC_ALPHA_ALWAYS 7u
@@ -501,10 +508,19 @@ static inline void shader_query_hint_unpack(const u32 words[SH_QUERY_WORDS], u8 
 #define SH_PUSH_CB_WINDOW    128
 #define SH_PUSH_CB_WINDOW_FS 176
 #define SH_PUSH_BYTES_WINDOWS 224
+/* With cb_bda, in place of the windows' offsets: the device address of each graphics stage's constant buffer table, a
+   u64 at this byte plus 8 times the stage's set (shader_vk_set). The table has SH_CB_TABLE_ENTRY bytes for each bank:
+   the bank's address (u64), its guest size in bytes (u32) and a zero word, which a read past the size reads */
+#define SH_PUSH_CB_TABLE        128
+#define SH_CB_TABLE_ENTRY       16
+#define SH_CB_TABLE_BYTES       (18 * SH_CB_TABLE_ENTRY)
 /* With tex_table: the window offsets (16-byte units) of the vertex and fragment programs' texture words, x and y of the
    uvec4 at this byte, and the push block's size */
 #define SH_PUSH_TEX_WORDS       224
 #define SH_PUSH_BYTES_TABLE     240
+/* With cb_address, a Maxwell program's push: where its per-draw block starts in its window (SNX_VKB_DRAW, in 16-byte
+   units), z of the same uvec4. An SM86 program pushes that place alone, at byte 0 */
+#define SH_PUSH_BLOCK_AT        (SH_PUSH_TEX_WORDS + 8)
 /* The per-draw block of SNX_VKB_DRAW: the push constants' words of a draw (pc[SH_PUSH_BYTES_TABLE / 4]). The window
    that the binding gives is at most SNX_DRAW_WINDOW bytes (a ring chunk, vk_stage_chunk), which a program declares
    whole, so that each block the push word 0 names is inside the declared array */
@@ -537,15 +553,29 @@ static inline void shader_query_hint_unpack(const u32 words[SH_QUERY_WORDS], u8 
 #define SH_MAP_NULL             0u
 enum { SH_MAP_CLASS_2D, SH_MAP_CLASS_2D_ARRAY, SH_MAP_CLASS_3D, SH_MAP_CLASS_CUBE, SH_MAP_CLASS_CUBE_ARRAY,
        SH_MAP_CLASS_MS, SH_MAP_CLASS_MS_ARRAY, SH_MAP_CLASSES };
+/* the view class of a plain slot's record (SH_MAP_CLASS_*), by its type, array and multisample bits */
+static inline u32 shader_map_class(const ShTex* t) {
+    if (t->flags & 2) return t->array ? SH_MAP_CLASS_MS_ARRAY : SH_MAP_CLASS_MS;
+    if (t->type == 2) return SH_MAP_CLASS_3D;
+    if (t->type == 3) return t->array ? SH_MAP_CLASS_CUBE_ARRAY : SH_MAP_CLASS_CUBE;
+    return t->array ? SH_MAP_CLASS_2D_ARRAY : SH_MAP_CLASS_2D;
+}
+/* whether the pool map can give slot t's view and sampler: a plain slot, its handle one word of a constant buffer */
+static inline int shader_map_plain(const ShTex* t) {
+    return !(t->flags & (SNX_TEX_INDEXED | SNX_TEX_MEMORY)) && !t->bl2;
+}
+/* the constant buffer of a Maxwell program's bound texture handles where it reads the pool map: the bank that the NVN
+   front end binds (nvn_draw.c's tex_bank). The renderer gives no map to a draw of another bank (DsBindings.tex_bank) */
+#define SH_MAP_BOUND_BANK       2u
 #define SH_MAP_FLAGS_WORD       4u      /* the record's word of flags */
 #define SH_MAP_FLAG_INT         1u      /* the format's numbers are integers */
 #define SH_MAP_FLAG_SINT        2u      /* signed ones */
 #define SH_MAP_FLAG_UNNORMALIZED 4u     /* the header takes coordinates in texels */
 #define SH_MAP_FLAG_SCALED      8u      /* a target at the resolution scale */
 /* Where the map is: the per-draw block's words SH_DRAW_MAP on (after the push constants' SNX_DRAW_WORDS, so a draw
-   that reads the map stages SH_DRAW_BYTES_MAP bytes): the map's device address, low and high, where the program reads
-   its global memory by address (ShCaps.gbuf_address), else the word index of the map's first word in the storage
-   buffer at the table set's binding SNX_TABLE_MAP (the high word 0); the word index of the version's header; the TIC
+   that reads the map stages SH_DRAW_BYTES_MAP bytes): the map's device address, low and high (an SM86 program reads
+   the map only where it reads its global memory by address, ShCaps.gbuf_address); the word index of the version's
+   header; the TIC
    limit (the pool's last index, bits 0-19) and the TSC limit (bits 20-31); then for the vertex stage and for the
    fragment stage the 64 bits (two words, low first) of the plain slots that take the draw's texture words, not the
    map: those whose record the draw could not use */
@@ -562,8 +592,20 @@ enum { SH_MAP_CLASS_2D, SH_MAP_CLASS_2D_ARRAY, SH_MAP_CLASS_3D, SH_MAP_CLASS_CUB
 #define SH_DRAW_CB_SIZES        (SH_DRAW_MAP + 8u)
 #define SH_DRAW_CB_SIZES_FS     (SH_DRAW_CB_SIZES + 9u)
 #define SH_DRAW_BYTES_SIZES     ((SH_DRAW_CB_SIZES + 18u) * 4u)
-#define SNX_TABLE_MAP           2u
-#define SH_MAP_WINDOW           (16u << 20) /* the bytes of the storage buffer the program declares */
+/* With cb_address: the per-draw block's words SH_DRAW_CB_BASE on (after the sizes), 36 words for the vertex stage and
+   36 for the fragment stage: bank b's device address in words 2 * b (low) and 2 * b + 1 (high). Only the banks that the
+   stage's program reads have theirs */
+#define SH_DRAW_CB_BASE          (SH_DRAW_CB_SIZES + 18u)
+#define SH_DRAW_CB_BASE_FS       (SH_DRAW_CB_BASE + 36u)
+#define SH_DRAW_BYTES_BASES      ((SH_DRAW_CB_BASE + 72u) * 4u)
+/* with draw_index: a block's place after the last's in a run, in 16-byte units, and the generic that carries the
+   block's place from the vertex program to the fragment program */
+#define SH_DRAW_STRIDE         ((SH_DRAW_BYTES_BASES + 15u) / 16u)
+/* 24, not 31: the built-in outputs count in maxVertexOutputComponents too, and 31 with the position was past 128.
+   The place is a float there, converted at each end (exact: it is below 2^20, SNX_DRAW_WINDOW in 16-byte units; a
+   bitcast gives denormals, which a driver can flush). A program that writes the generic itself writes a float vec4,
+   and a u32 input over a float output breaks the interface match of the two stages */
+#define SH_DRAW_INDEX_LOCATION 24u
 #define SNX_TABLE_IMAGES        65536u
 #define SNX_TABLE_SAMPLERS      4096u
 #define SNX_TABLE_SAMPLER_SHIFT 20
@@ -589,6 +631,18 @@ enum { SH_MAP_CLASS_2D, SH_MAP_CLASS_2D_ARRAY, SH_MAP_CLASS_3D, SH_MAP_CLASS_CUB
 #define SH_ATTR_CONSTANT        (1u << 22) /* no data: 0, 0, 0, 1 */
 /* an element each divisor (its last record word) instances, not each vertex */
 #define SH_ATTR_INSTANCED       (1u << 23)
+/* A Maxwell vertex module that fetches declares a specialization constant for each attribute it fetches, SpecId
+   SH_SPEC_FETCH + the attribute's number: SH_FETCH_KNOWN with the format fields of the attribute's record word
+   (SH_ATTR_FORMAT_MASK: its size code, type, BGRA, constant and instanced) where the pipeline names its format
+   (vk/pipeline.c, PipeKey.vs_fetch), so that the driver compiles the fetch of that format alone, as a device's
+   vertex input does it; 0, the default, for a pipeline that names none, whose program takes each draw's format from
+   the record. As the record's word alone the format is a value the program computes with for every vertex: every
+   format's decode ran, and the last selects chose one (2,968 instructions in the median vertex program of one
+   game's world, 274 where the device fetched) */
+#define SH_SPEC_FETCH           32u
+#define SH_SPEC_FETCH_DECLARED  (1u << 31) /* ShaderInfo.spec's mark of a module that declares them */
+#define SH_FETCH_KNOWN          (1u << 31)
+#define SH_ATTR_FORMAT_MASK     0x00FFF000u
 /* Device capabilities the renderer sets before translating, and the values offline translation takes. A 1-bit
    field holds 0 or 1: a mask goes in through a test (!= 0), or its bit is lost */
 typedef struct {
@@ -607,11 +661,25 @@ typedef struct {
        each bank's offset into its window comes from push constants (SH_PUSH_CB_WINDOW), so a draw that writes new
        constants keeps its buffer set (vk/render.c stage_set_) */
     unsigned cb_windows : 1;
+    /* with cb_windows, a Maxwell graphics program reads its constant buffers by device address: its stage's table
+       (SH_PUSH_CB_TABLE) holds each bank's address and guest size, and a read past the size gives 0, as the console's
+       GPU does. No descriptor is bound for a bank, and a draw binds no constant buffer (vk/render.c cb_table) */
+    unsigned cb_bda : 1;
     /* with cb_windows, an SM86 vertex or fragment program reads 0 past each windowed bank's guest size, which the
        per-draw block gives (SH_DRAW_CB_SIZES): a bank that the guest binds shorter than the program can read takes a
        window too, where its window holds the ring's next bytes past it. Descriptor buffers and heaps take it: they have
        no dynamic uniform buffers for those banks, and each new offset was a new table */
     unsigned cb_sizes : 1;
+    /* with cb_windows, an SM86 vertex or fragment program reads each bank below uniform_cbufs by device address: the
+       bank's base is in the per-draw block (SH_DRAW_CB_BASE), its size there (SH_DRAW_CB_SIZES) bounds the reads, and no uniform buffer is
+       bound for it (docs/dev/gpu-draw-path.md, step 3) */
+    unsigned cb_address : 1;
+    /* with cb_address, an SM86 vertex program finds its per-draw block at push.x plus DrawIndex blocks
+       (SH_DRAW_STRIDE), so that one indirect draw can draw a run of draws whose blocks follow each other
+       (docs/dev/gpu-draw-path.md, step 5). It writes where the block starts to generic SH_DRAW_INDEX_LOCATION, flat, and
+       a fragment program reads its block there where SH_SPEC_DRAW_VARYING is 1: a pipeline with no stage between the
+       two. Elsewhere the fragment program reads push.x */
+    unsigned draw_index : 1;
     /* with cb_windows, an SM86 vertex or fragment program's plain textures come from the texture table at set
        table_set, by the words the renderer gives each draw (SH_PUSH_TEX_WORDS), not from its stage's set */
     unsigned tex_table : 1;

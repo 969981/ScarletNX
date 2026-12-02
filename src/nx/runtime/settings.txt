@@ -1586,6 +1586,46 @@ setting Draw state check
     help compared too. A texture the quick check finds unchanged is checked the full way too, and the log counts where
     help the full check found a change. The buffers and images of a draw past the count it has of each, which a draw
     help leaves unwritten, hold a pattern, so a read past a count shows. Slow: for checking what a draw keeps
+setting Draw slots
+    key draw_slots
+    int 0 3
+    default 3
+    startup
+    words Off|Constants|Inputs|Textures
+    help 1 = the draw path of docs/dev/draw-path-rewrite.md, option A: each binding slot of a draw keeps the host
+    help object it resolved to, and events (a new submission, a barrier, a change of the GPU's mappings or of a region
+    help of guest memory) end it. A draw tests the slots and resolves only those that an event ended or whose input
+    help changed. Constant buffers are read in place by their device addresses (as vk_cb_bda), with no copy. 2 = the
+    help vertex streams, the index buffer and the read-only storage buffers in slots too. 3 = the fragment program's
+    help texture slots too, kept while no texture event moved over them. With draw_state_check, each
+    help kept slot is resolved again and compared. 0 = the draw path with its memos
+setting NVN binds
+    key nvn_binds
+    int 0 2
+    default 2
+    startup
+    words Off|Shadow|On
+    help 1 = docs/dev/draw-path-rewrite.md, option B's first step: the NVN front end translates each constant buffer,
+    help vertex stream and index buffer it binds to its guest address on the GPU thread, at the bind, from an index of
+    help the game's memory pools, and the draw record carries it. The renderer still translates each one itself, and
+    help counts every 600 presents where the two agree. 2 = the renderer's slots that read guest memory in place take
+    help the bind's translation and walk no page table. The front end also gives each vertex format an id, and a kept
+    help draw answers a format whose id it saw before with no compare (1: it compares too). 0 = the renderer translates
+    help alone
+setting Tex ix
+    key tex_ix
+    int 0 2
+    default 1
+    startup
+    words Off|On|Index
+    help 1 = with draw_slots=3, docs/dev/draw-path-rewrite.md, option B's texture step: the renderer keeps what each
+    help texture handle a bind names resolved to (the texture, its headers, its view and its sampler) by the handle's
+    help pool indices, for every slot, stage and draw that binds it. An entry holds over presents and write tracking
+    help epochs until an event moves over it: a write to its headers, a change of the GPU's mappings or a result over
+    help its memory, a surface made or freed there, or a change that the texture's own check finds. With
+    help draw_state_check, each texture taken from an entry is resolved again and compared. 2 = also an index from
+    help the entries' guest granules, which the log of the events clears, in place of a read of each entry's
+    help generations at its check (with draw_state_check, both, and compared). 0 = option A's slots
 setting Pool map shadow
     key pool_map_shadow
     int 0 1
@@ -1609,14 +1649,24 @@ setting Texture events shadow
     help texels are current. The renderer still checks each texture as before, and the log counts every 600 presents the
     help claims each check contradicted, and with draw_state_check=1 names the first ones. Nothing on the screen changes.
     help Slow: for checking the events that bindless textures will take (docs/dev/draw-cost.md, item 7b)
+setting Texture events
+    key tex_events
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = a texture that a draw kept is taken with no check while the present and the write tracking epoch are
+    help the same as at its last check, and no event moved over its headers or its memory since (the GPU side's
+    help writes, results added or landed, a change of the targets over it, surfaces made or freed, a write into the
+    help texture). 0 = each kept texture is checked at each draw (docs/dev/draw-cost.md, item 7b)
 setting Pool map
     key pool_map
     int 0 1
     default 0
     startup
     words Off|On
-    help 1 = an Ounce game's textures, where the GPU reads its global memory by address and has unified image
-    help layouts, come to each draw through a map of the game's texture and sampler pools on the GPU, which the draws
+    help 1 = a game's textures, where the GPU has unified image layouts and reads an Ounce game's global memory or a
+    help Switch game's constant banks by address, come to each draw through a map of the game's texture and sampler pools on the GPU, which the draws
     help that sampled them before taught: a draw writes no word for a texture the map holds, and leaves out the read
     help barriers that the barriers at the writer cover (writer_barriers, on with it). The log counts the textures
     help through the map, and why the others are not, every 600 presents. For measuring the step to bindless textures
@@ -1837,6 +1887,8 @@ setting Guest memory
     help mirror can be (sparse residency of buffers): what the GPU only reads is copied there (uma_copies), and what
     help it writes stays in its own memory or in the mirror. Else 1. A 3DS game takes it too, for the
     help board's RAM: 1 = the GPU works on a copy of it in its own memory, 2 = on the RAM in place
+    help While RenderDoc is in the game (renderdoc), 0 never moves guest memory into dma-bufs, whose device addresses a
+    help capture's replay can't give back, so a capture replays
     help (docs/platforms/3ds/README.md)
 setting Guest memory in place
     key uma_memory
@@ -1964,6 +2016,15 @@ setting Constant buffers by address
     help 1 = with descriptor heaps, a constant buffer that a shader reads only at constant offsets is mapped by its
     help address, and its draws write no descriptor for it. A read at an offset from a register keeps the
     help descriptor, whose range bounds it. 0 = a descriptor for every constant buffer
+setting Constant buffers by device address
+    key vk_cb_bda
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = with descriptor sets and constant buffer windows, a Maxwell graphics program reads its constant buffers
+    help by their device addresses, from a table of each stage's banks that a draw writes, and a draw binds no
+    help descriptor for them. It needs bufferDeviceAddress and 64-bit integers. 0 = descriptors or windows
 setting Constant buffer windows
     key vk_cb_windows
     int 0 2
@@ -2732,6 +2793,16 @@ setting DS compile first
     words Off|On
     help Off = a game with no module is not compiled before it starts: every block compiles as the run reaches it (a
     help quick look at a game, --aot=0; a recompile does it later, from the hints)
+setting DS slot-2 device
+    label Slot-2 device
+    key nds_slot2
+    text 8
+    default none
+    startup
+    words none=None|rumble=Rumble Pak
+    help What sits in slot 2, the GBA cartridge's: none, or a Rumble Pak, which a game with rumble finds as it finds the
+    help console's and shakes the gamepads with, as strongly as gamepad_rumble says. Another word is said, and the slot
+    help stays empty
 
 table g_nds_debug_ini
 setting DS trace

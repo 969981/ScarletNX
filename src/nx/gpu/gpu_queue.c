@@ -45,6 +45,9 @@ typedef struct {
 #define GQ_RING      (8u << 20)
 #define GQ_ALIGN     32u     /* the header's size: the room left at the ring's end always takes a filler record */
 #define GQ_SLEEP_NS  1000000 /* a sleeper looks again after this, whatever woke it */
+#ifndef GQ_PARK_PAUSE
+#define GQ_PARK_PAUSE() ((void)0) /* tests/gpu_queue_records.c holds the renderer thread there */
+#endif
 /* written[]: for each slot of pages, the highest fence that wrote one of them. Two pages in one slot share it, so a
    read can wait longer than it needs, never less */
 #define GQ_SLOT_BITS 16
@@ -58,6 +61,9 @@ static struct {
     int on;         /* it takes the records, where the front end doesn't run them itself: the front end's alone */
     u64 queued;     /* the fence of the last record put in: the front end's alone */
     u64 written[1u << GQ_SLOT_BITS];
+    /* lost[]: for each slot of pages, the highest fence of a write over one of them that fell out of the list of
+       recent writes (gq_recent_add). Shared slots make it higher, never lower */
+    u64 lost[1u << GQ_SLOT_BITS];
     /* the front end's side */
     _Alignas(64) _Atomic u64 head; /* bytes put in, from the start: modulo GQ_RING in the ring */
     _Atomic u32 work;              /* moves with each publish: the renderer thread sleeps on it */
@@ -70,10 +76,14 @@ static struct {
     _Atomic u64 keep;
     _Atomic u32 progress;          /* moves with each record done: the front end sleeps on it */
     _Atomic int putter_sleeps;
-    /* the change between the two (gq_mode): the front end clears split, and the renderer thread, once out of the
-       record it runs, sets parked and takes no record until split is set again. One side takes the records at a
-       time, so they run in their order */
-    _Atomic int split, parked;
+    /* the change between the two (gq_mode): the front end clears split and then counts the change in off, and the
+       renderer thread, once out of the record it runs, stores in parked the count it saw with split clear, and takes no
+       record until split is set again. The front end waits for parked to reach its own count. A flag in place of
+       the count was set by a renderer thread that had read split clear just before the front end set it again: it
+       then took records, and the next change found the flag set and ran records beside it. One side takes the
+       records at a time, so they run in their order */
+    _Atomic int split;
+    _Atomic u32 off, parked;
     u64 next_at;          /* the taker's: where the record after the one it runs starts (gq_peek_call) */
     _Atomic u64 presents; /* the renderer's presents (gq_present), for gq_auto */
     _Atomic u64 run_ns;   /* the renderer thread's time in records, for gq_auto */
@@ -90,21 +100,40 @@ typedef struct {
 } GqRecent;
 static GqRecent g_gq_recent[GQ_RECENT];
 static u32 g_gq_recent_n;
-static u64 g_gq_lost; /* the fence of the last write that fell out of the list */
+static u32 gq_slot(u64 page);
+/* the slots of the pages of [gva, gva + size), all of them past 1 << GQ_SLOT_BITS pages: first and last */
+static void gq_pages(u64 gva, u64 size, u64* first, u64* last) {
+    *first = gva >> 12;
+    *last = (gva + size - 1) >> 12;
+    if (*last - *first >= (1u << GQ_SLOT_BITS)) *last = *first + (1u << GQ_SLOT_BITS) - 1; /* every slot already */
+}
+/* The list lost a write: only the reads over its pages wait for it (gq_read). One fence for the whole list made each
+   read wait for every queued write over its pages once any write fell out. In one Switch 1 world about 11,400
+   constant buffer writes a present filled the list while the renderer thread was more than a present behind, and
+   each compute launch's read of its description waited about 22 ms */
+static void gq_recent_lose(const GqRecent* e) {
+    if (!e->size) return;
+    u64 first, last;
+    gq_pages(e->gva, e->size, &first, &last);
+    for (u64 p = first; p <= last; p++)
+        if (g_gq.lost[gq_slot(p)] < e->fence) g_gq.lost[gq_slot(p)] = e->fence;
+}
 static void gq_recent_add(u64 gva, u64 size, u64 fence, u64 at, u32 fwd) {
     GqRecent* e = &g_gq_recent[g_gq_recent_n % GQ_RECENT];
-    if (g_gq_recent_n >= GQ_RECENT) g_gq_lost = e->fence;
+    if (g_gq_recent_n >= GQ_RECENT) gq_recent_lose(e);
     g_gq_recent_n++;
     *e = (GqRecent){gva, size, fence, at, fwd, 0};
 }
+static _Thread_local int t_gq_taker;       /* this is the renderer thread (gq_thread) */
+static void (*_Atomic g_gq_run_end)(void); /* gq_on_run_end's */
 static _Thread_local int t_gq_run;    /* this thread runs a record: its writes are the record's own */
 static _Thread_local int t_gq_direct; /* this thread holds the renderer's lock (gq_direct): it runs renderer code */
 
 static u32 gq_slot(u64 page) { return (u32)((page * 0x9E3779B97F4A7C15ull) >> (64 - GQ_SLOT_BITS)); }
 static void gq_mark(u64 gva, u64 size, u64 fence) {
     if (!size) return;
-    u64 first = gva >> 12, last = (gva + size - 1) >> 12;
-    if (last - first >= (1u << GQ_SLOT_BITS)) last = first + (1u << GQ_SLOT_BITS) - 1; /* every slot already */
+    u64 first, last;
+    gq_pages(gva, size, &first, &last);
     for (u64 p = first; p <= last; p++) g_gq.written[gq_slot(p)] = fence;
 }
 /* The records' time by kind (a probe): a record's kind, for a call its function and the first word of its payload
@@ -323,12 +352,16 @@ static u32 gq_take_one(void) {
 static void gq_thread(void* arg) {
     (void)arg;
     SNX_THREAD_NAME("GPU renderer");
+    t_gq_taker = 1;
     for (;;) {
+        /* the count first: split was cleared before it moved, so split read clear after it is this change's */
+        const u32 off = atomic_load_explicit(&g_gq.off, memory_order_seq_cst);
         if (!atomic_load_explicit(&g_gq.split, memory_order_seq_cst)) {
             /* the front end runs the records on its thread: it waits for parked, after this thread's last record */
             u32 w = atomic_load_explicit(&g_gq.work, memory_order_seq_cst);
-            if (!atomic_load_explicit(&g_gq.parked, memory_order_relaxed)) {
-                atomic_store_explicit(&g_gq.parked, 1, memory_order_seq_cst);
+            GQ_PARK_PAUSE(); /* a test's: the front end may set split again here */
+            if (atomic_load_explicit(&g_gq.parked, memory_order_relaxed) != off) {
+                atomic_store_explicit(&g_gq.parked, off, memory_order_seq_cst);
                 atomic_fetch_add_explicit(&g_gq.progress, 1, memory_order_seq_cst);
                 plat_wake_word(&g_gq.progress);
             }
@@ -342,6 +375,8 @@ static void gq_thread(void* arg) {
             u64 t0 = plat_ns(), n = 0, all = 0;
             for (u32 b; atomic_load_explicit(&g_gq.split, memory_order_relaxed) && (b = gq_take_one()) != 0; n++)
                 all += b;
+            void (*const run_end)(void) = atomic_load_explicit(&g_gq_run_end, memory_order_acquire);
+            if (run_end) run_end();
             u64 ns = plat_ns() - t0;
             gqs_add(GQS_RUN_NS, ns);
             gqs_add(GQS_RUNS, n);
@@ -431,12 +466,14 @@ static void gq_mode(int on) {
     if (!g_gq.started || on == g_gq.on) return;
     if (!on) {
         atomic_store_explicit(&g_gq.split, 0, memory_order_seq_cst);
+        const u32 off = atomic_load_explicit(&g_gq.off, memory_order_relaxed) + 1; /* the front end alone moves it */
+        atomic_store_explicit(&g_gq.off, off, memory_order_seq_cst);
         atomic_fetch_add_explicit(&g_gq.work, 1, memory_order_seq_cst);
         plat_wake_word(&g_gq.work);
-        while (!atomic_load_explicit(&g_gq.parked, memory_order_seq_cst)) {
+        while (atomic_load_explicit(&g_gq.parked, memory_order_seq_cst) != off) {
             u32 w = atomic_load_explicit(&g_gq.progress, memory_order_seq_cst);
             atomic_store_explicit(&g_gq.putter_sleeps, 1, memory_order_seq_cst);
-            if (!atomic_load_explicit(&g_gq.parked, memory_order_seq_cst))
+            if (atomic_load_explicit(&g_gq.parked, memory_order_seq_cst) != off)
                 plat_wait_word(&g_gq.progress, w, GQ_SLEEP_NS);
             atomic_store_explicit(&g_gq.putter_sleeps, 0, memory_order_relaxed);
         }
@@ -445,7 +482,6 @@ static void gq_mode(int on) {
         return;
     }
     gq_drain(); /* nothing: on this thread each record ran as it was queued */
-    atomic_store_explicit(&g_gq.parked, 0, memory_order_seq_cst);
     atomic_store_explicit(&g_gq.split, 1, memory_order_seq_cst);
     g_gq.on = 1;
     atomic_fetch_add_explicit(&g_gq.work, 1, memory_order_seq_cst);
@@ -666,11 +702,15 @@ void gq_i2m_block(const GpuI2m* t, u64 at, u64 size) {
     gq_commit(r);
 }
 /* the highest fence of a queued write over a page of [gva, gva + size), or higher where pages share a slot */
-static u64 gq_written(u64 gva, u64 size) {
-    u64 first = gva >> 12, last = (gva + size - 1) >> 12, need = 0;
-    if (last - first >= (1u << GQ_SLOT_BITS)) last = first + (1u << GQ_SLOT_BITS) - 1;
-    for (u64 p = first; p <= last; p++)
-        if (g_gq.written[gq_slot(p)] > need) need = g_gq.written[gq_slot(p)];
+static u64 gq_written(u64 gva, u64 size, u64* lost) {
+    u64 first, last, need = 0;
+    gq_pages(gva, size, &first, &last);
+    *lost = 0;
+    for (u64 p = first; p <= last; p++) {
+        const u32 k = gq_slot(p);
+        if (g_gq.written[k] > need) need = g_gq.written[k];
+        if (g_gq.lost[k] > *lost) *lost = g_gq.lost[k];
+    }
     return need;
 }
 /* the front end's read of [gva, gva + size): 1 when dst took its bytes from a queued write, else after the waits it
@@ -683,9 +723,10 @@ static int gq_read(u64 gva, void* dst, u64 size) {
        over these bytes, so the scans below start at the newest write of fence need or lower. Each read scanned
        every write not run before (thousands while the renderer thread is behind), and that was about half of the
        front end's time in one game */
-    u64 need = gq_written(gva, size);
+    u64 lost;
+    u64 need = gq_written(gva, size, &lost);
     if (need <= done) return 0;
-    if (g_gq_lost <= done) { /* the list holds every write not run yet: the newest over these bytes decides */
+    if (lost <= done) { /* the list holds every write over these pages not run yet: the newest over the bytes decides */
         u32 n = g_gq_recent_n < GQ_RECENT ? g_gq_recent_n : GQ_RECENT, skip = 0, hi = n;
         /* the fences in the list grow with its order: skip, the count of the newest entries above need */
         while (skip < hi) {
@@ -766,6 +807,21 @@ void gq_peek_log(GqFn base) {
     LOG("gpu: split: the records after a draw: %s\n", line);
     g_gq_peek.none = 0;
     memset(g_gq_peek.kind, 0, sizeof g_gq_peek.kind);
+}
+void gq_on_run_end(void (*fn)(void)) { atomic_store_explicit(&g_gq_run_end, fn, memory_order_release); }
+int gq_next_is_call(GqFn fn) {
+    /* the renderer thread's alone, which goes on to the next record: the front end runs a record and goes back to work
+       of its own */
+    if (!t_gq_taker || !atomic_load_explicit(&g_gq.split, memory_order_relaxed)) return 0;
+    u64 at = g_gq.next_at;
+    const u64 head = atomic_load_explicit(&g_gq.head, memory_order_acquire);
+    if (at != head && ((const GqRecord*)(const void*)(g_gq.ring + at % GQ_RING))->kind == GQ_SKIP)
+        at += ((const GqRecord*)(const void*)(g_gq.ring + at % GQ_RING))->bytes; /* the filler at the ring's end */
+    if (at == head) return 0;
+    const GqRecord* r = (const GqRecord*)(const void*)(g_gq.ring + at % GQ_RING);
+    GqFn f;
+    memcpy(&f, &r->gva, sizeof f);
+    return r->kind == GQ_CALL && f == fn;
 }
 const void* gq_peek_call(GqFn fn, u64* bytes) {
     u64 at = g_gq.next_at, head = atomic_load_explicit(&g_gq.head, memory_order_acquire);

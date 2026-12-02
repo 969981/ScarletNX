@@ -259,10 +259,16 @@ static _Atomic u64* gmmu_l2(u32 i) {
     return t;
 }
 /* the renderer's caches may describe what was mapped at [gva, gva+size) before: they hear of every change */
+/* the table's changes so far, at the start and at the end of each: a cache of translations made between the two sees
+   another count after them (gmmu_changes) */
+static _Atomic u64 g_gmmu_changes;
+u64 gmmu_changes(void) { return atomic_load_explicit(&g_gmmu_changes, memory_order_acquire); }
 static void gmmu_change_begin(u64 gva, u64 size) {
+    atomic_fetch_add_explicit(&g_gmmu_changes, 1, memory_order_acq_rel);
     if (g_gpu_mapping_begin) g_gpu_mapping_begin(gva, size, GPU_MAPPING_GMMU);
 }
 static void gmmu_change_end(u64 gva, u64 size) {
+    atomic_fetch_add_explicit(&g_gmmu_changes, 1, memory_order_acq_rel);
     gpu_mem_remapped(gva, size);
     if (g_gpu_mapping_end) g_gpu_mapping_end();
 }
@@ -879,6 +885,7 @@ void syncpt_events(void) {
     if (atomic_load_explicit(&g_hle.nvdrv.armed_tables, memory_order_seq_cst)) nv_events_check();
     gsv_syncpt_changed(); /* the Ounce syncpoint supervisor's armed waits */
 }
+int syncpt_events_due(void) { return t_hle.nvdrv.events_due != 0; }
 void syncpt_incr(u32 id) { syncpt_add(id, 1); }
 /* raises the promised maximum by n, from at least the current value: what a fence handed back now will reach */
 u32 syncpt_promise(u32 id, u32 n) {

@@ -87,7 +87,20 @@ static void lock_site_note(uintptr_t at, int gpu, u64 ns) {
         return;
     }
 }
+/* vk_lock_keep's answers: kept, and not (the renderer thread's to write, with no locked add) */
+static _Atomic u64 g_keep_n[2];
+static u64 g_keep_read[2]; /* what vk_lock_log read last */
 void vk_lock_log(void) {
+    u64 keep[2];
+    for (u32 k = 0; k < 2; k++) {
+        const u64 now = atomic_load_explicit(&g_keep_n[k], memory_order_relaxed);
+        keep[k] = now - g_keep_read[k];
+        g_keep_read[k] = now;
+    }
+    if (keep[0] + keep[1])
+        LOG("vulkan: vk_lock kept from a draw record to the next %llu times in the last 600 presents, let go %llu "
+            "times there\n",
+            (unsigned long long)keep[0], (unsigned long long)keep[1]);
     for (u32 i = 0; i < LOCK_SITES; i++) {
         uintptr_t at = atomic_load_explicit(&g_lock_site[i].at, memory_order_relaxed);
         if (!at) break;
@@ -272,6 +285,22 @@ void vk_unlock(void) {
        pause, part-way through the work that records them */
     if (t_vkdepth == 1 && !t_vkpaused && vk_own_held_any()) vk_own_release_held();
     if (!--t_vkdepth) vk_let_go();
+}
+static int lock_keep(void) {
+    if (t_vkdepth != 1 || t_vkpaused || atomic_load_explicit(&g_vk_waiting, memory_order_seq_cst) ||
+        vk_release_events_due())
+        return 0;
+    if (own_owed_any()) vk_rt_watch_owed();
+    if (vk_own_later_any()) vk_own_release_later();
+    if (vk_own_held_any()) vk_own_release_held();
+    /* a release those made: its events are signaled with no lock held */
+    return !vk_release_events_due();
+}
+int vk_lock_keep(void) {
+    const int kept = lock_keep();
+    _Atomic u64* c = &g_keep_n[!kept];
+    atomic_store_explicit(c, atomic_load_explicit(c, memory_order_relaxed) + 1, memory_order_relaxed);
+    return kept;
 }
 int vk_trylock(void) {
     if (!t_vkdepth && !pm_trylock(&g_vklock)) return 0;
@@ -1553,7 +1582,8 @@ static bool choose_device(SnxVkChoice* c, void* user) {
        way without it. extension_bans.txt's "warn" lines on it are said (vk_bans_filter): an "off" line could not be
        kept, and the log says so */
     if (!q12.timelineSemaphore)
-        fatal("vulkan: %s has no timeline semaphores, which Vulkan 1.2 requires", g_vk.props.deviceName);
+        fatal_as(SNX_ERROR_GPU_OLD, "vulkan: %s has no timeline semaphores, which Vulkan 1.2 requires",
+                 g_vk.props.deviceName);
     if (vk_ban_find("timelineSemaphore"))
         WARN("vulkan: extension_bans.txt turns timelineSemaphore off on this driver, but the renderer has no way "
              "without it: it stays on\n");
@@ -1687,8 +1717,9 @@ static bool choose_device(SnxVkChoice* c, void* user) {
         uint32_t ban_line = vk_ban_find(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
         if (ban_line) vk_ban_why(ban_line, ban, sizeof ban);
         if (mode < 0)
-            fatal("settings: vertex_input_dynamic_state=%s is not auto, on or off",
-                  g_settings.vertex_input_dynamic_state);
+            fatal_given(1, &(SnxError){.kind = SNX_ERROR_SETTING_VALUE, .key = "vertex_input_dynamic_state"},
+                        "settings: vertex_input_dynamic_state=%s is not auto, on or off",
+                        g_settings.vertex_input_dynamic_state);
 #if defined(__ANDROID__)
         int android = 1;
 #else
@@ -2008,11 +2039,16 @@ static bool choose_device(SnxVkChoice* c, void* user) {
     /* the texture table of SM86 programs (table.c): one set that the renderer writes while draws that bind it are
        pending, with slots that hold nothing yet. vk_pipeline_init decides with the limits and the other caps */
     /* SM86 programs' global memory by device address (ShCaps.gbuf_address, with the texture table): the buffers its
-       bindings come from and their memory get device addresses. vk_pipeline_init decides with the other caps */
-    g_vk.has_gbuf_address = g_shader_sm86 && q12.bufferDeviceAddress && g_vk.feat.shaderInt64;
-    g_vk.has_table_features =
-        g_shader_sm86 && q12.descriptorBindingPartiallyBound && q12.descriptorBindingSampledImageUpdateAfterBind &&
-        q12.descriptorBindingUpdateUnusedWhilePending && g_vk.feat.shaderSampledImageArrayDynamicIndexing;
+       bindings come from and their memory get device addresses, and Maxwell programs' constant banks by address and
+       vertex fetch. vk_pipeline_init decides with the other caps */
+    g_vk.has_gbuf_address = q12.bufferDeviceAddress && g_vk.feat.shaderInt64;
+    /* draw_slots reads them by address too: a slot keeps a bank's address, which no set holds */
+    g_vk.cb_bda = (g_settings.constant_buffers_by_device_address || g_settings.draw_slots) && !g_shader_sm86 &&
+                  q12.bufferDeviceAddress &&
+                  g_vk.feat.shaderInt64;
+    g_vk.has_table_features = q12.descriptorBindingPartiallyBound && q12.descriptorBindingSampledImageUpdateAfterBind &&
+                              q12.descriptorBindingUpdateUnusedWhilePending &&
+                              g_vk.feat.shaderSampledImageArrayDynamicIndexing;
     VkPhysicalDeviceVulkan12Features f12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
         .pNext = &f11,
@@ -2021,7 +2057,7 @@ static bool choose_device(SnxVkChoice* c, void* user) {
         .timelineSemaphore = VK_TRUE,
         .hostQueryReset = q12.hostQueryReset,
         .bufferDeviceAddress = g_vk.has_descriptor_buffers || g_vk.has_descriptor_heap_support ||
-                               g_vk.has_copy_indirect || g_vk.has_inplace_loads || g_vk.has_gbuf_address,
+                               g_vk.has_copy_indirect || g_vk.has_inplace_loads || g_vk.has_gbuf_address || g_vk.cb_bda,
         .shaderFloat16 = q12.shaderFloat16,
         .shaderOutputViewportIndex = q12.shaderOutputViewportIndex,
         .shaderOutputLayer = q12.shaderOutputLayer,
@@ -2738,7 +2774,9 @@ static void gpu_pstate_hold(int mode, int has_drm, const char* boost_lacks) {
 static int create_device(void) {
     /* the GPU's clocks held (gpu_pstate_hold): read here, as an NVIDIA device is made with what holds them */
     int pstate = snx_gpu_pstate_mode(g_settings.gpu_pstate);
-    if (pstate < 0) fatal("settings: gpu_pstate=%s is not auto, on or off", g_settings.gpu_pstate);
+    if (pstate < 0)
+        fatal_given(1, &(SnxError){.kind = SNX_ERROR_SETTING_VALUE, .key = "gpu_pstate"},
+                    "settings: gpu_pstate=%s is not auto, on or off", g_settings.gpu_pstate);
     DeviceChoice d = {.vk = g_vk, .translate = g_spirv_translate, .pstate = pstate};
     VkExtensionSetting settings[VK_EXTENSION_SETTINGS];
     char none[160], err[1024];
@@ -2757,13 +2795,14 @@ static int create_device(void) {
                                   .needs_of = device_needs,
                                   .say = ban_say};
     snx_vk_device_settings(&request, settings);
+    request.pstate = NULL; /* held below, with NVIDIA's boost on the swapchain (gpu_pstate_hold) */
     SnxVkDevice made;
     if (!snx_vk_device_make(&request, &made, err, sizeof err)) {
         /* a table that does not read is the build's fault, and which bans hold would be unknown; a setting that does
            not read stops the game, as the player meant a ban, a hidden command or an extension's value the run would
            otherwise leave as it is */
-        if (made.refused == SNX_VK_REFUSED_TABLE) fatal("vulkan: %s", err);
-        if (made.refused == SNX_VK_REFUSED_SETTING) fatal("settings: %s", err);
+        if (made.refused == SNX_VK_REFUSED_TABLE) fatal_as(SNX_ERROR_GPU_START, "vulkan: %s", err);
+        if (made.refused == SNX_VK_REFUSED_SETTING) fatal_as(SNX_ERROR_SETTING_VALUE, "settings: %s", err);
         WARN("vulkan: %s\n", err);
         /* each device and what it lacks, where the choice said nothing of its own */
         if (made.passed_over && !g_vk.start_failure[0]) start_failure_devices();
@@ -2802,7 +2841,7 @@ static int create_device(void) {
     vk_mem_init(sparse_queue);
     /* the renderer's own allocator (devmem.c): its blocks are 64 MiB at most, and no more than the cap */
     if (!vk_devmem_init(g_vk.has_descriptor_buffers || g_vk.has_descriptor_heap_support || g_vk.has_copy_indirect ||
-                        g_vk.has_inplace_loads || g_vk.has_gbuf_address))
+                        g_vk.has_inplace_loads || g_vk.has_gbuf_address || g_vk.cb_bda))
         return 0;
     atomic_store_explicit(&g_devmem_ready, 1, memory_order_release);
     { /* a GPU of 4 GiB or less: memory held back for render targets (devmem.c vk_devmem_reserve) */
@@ -3286,7 +3325,8 @@ int vk_init(void) {
     u32 cap;
     /* the instance is made for the version the setting allows, so it is read before. A value it takes not stops the
        game, as a player who wrote vk_api=1.3 would otherwise play the way they meant to leave */
-    if (!vk_api_setting(g_settings.vulkan_api, &cap, why, sizeof why)) fatal("settings: %s", why);
+    if (!vk_api_setting(g_settings.vulkan_api, &cap, why, sizeof why))
+        fatal_given(1, &(SnxError){.kind = SNX_ERROR_SETTING_VALUE, .key = "vk_api"}, "settings: %s", why);
     if (cap) g_vk.api_cap = cap;
     pm_init(&g_vklock);
     pm_init(&g_vk.sc_lock);

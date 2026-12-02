@@ -18,6 +18,7 @@
 #include "nx/gpu/vk/ledger.h"
 #include "nx/gpu/vk/resource_stats.h"
 #include "nx/gpu/vk/descriptors.h"
+#include "nx/gpu/vk/descriptor_heaps.h"
 #include "nx/gpu/vk/texture_arrays.h"
 #include "nx/gpu/vk/uma_budget.h"
 #include "nx/runtime/platform/plat.h"
@@ -246,7 +247,10 @@ static void dead_free(Frame* f) {
         Dead* d = &f->dead[i];
         if (d->v1) vk_image_view_destroy(g_vk.dev, d->v1, NULL);
         if (d->v2) vk_image_view_destroy(g_vk.dev, d->v2, NULL);
-        if (d->view) vkDestroyBufferView(g_vk.dev, d->view, NULL);
+        if (d->view) { /* the sets that last (record.c) name it by handle: before a new view can get it */
+            vk_descriptor_forget_buffer_view(d->view);
+            vkDestroyBufferView(g_vk.dev, d->view, NULL);
+        }
         if (d->img) vk_image_destroy(d->img, d->mem);
         if (d->buf) {
             vk_mem_untrack(d->mem);
@@ -382,7 +386,7 @@ void vk_wait_semaphore(VkSemaphore sem, u64 value) {
                 vk_ck_report();
                 if (vk_lock_held() && !vk_share_on())
                     vk_surf_census_log("the GPU was lost"); /* what the memory held, for the report */
-                fatal("vulkan: the GPU device was lost (driver reset or crash)");
+                fatal_as(SNX_ERROR_GPU_LOST, "vulkan: the GPU device was lost (driver reset or crash)");
             }
             return;
         }
@@ -414,9 +418,10 @@ void vk_wait_semaphore(VkSemaphore sem, u64 value) {
             stopped_wait_lost(sem, value);
             vk_checkpoint_dump("GPU stopped");
             vk_ck_report(); /* what the submissions it has not finished hold */
-            fatal("vulkan: the GPU stopped responding: no work finished for %llu s (at submission %llu, waiting for "
-                  "%llu)",
-                  stuck_ns() / 1000000000ull, (unsigned long long)now, (unsigned long long)value);
+            fatal_as(SNX_ERROR_GPU_LOST,
+                     "vulkan: the GPU stopped responding: no work finished for %llu s (at submission %llu, waiting for "
+                     "%llu)",
+                     stuck_ns() / 1000000000ull, (unsigned long long)now, (unsigned long long)value);
         }
     }
 }
@@ -464,8 +469,9 @@ int vk_host_wait(const VkHostTimeline* t, u64 value) {
             stopped_wait_lost(t->sem, value);
             vk_checkpoint_dump("GPU stopped");
             vk_ck_report();
-            fatal("vulkan: the GPU stopped responding: a submission of the runtime's own wasn't done for %llu s",
-                  stuck_ns() / 1000000000ull);
+            fatal_as(SNX_ERROR_GPU_LOST,
+                     "vulkan: the GPU stopped responding: a submission of the runtime's own wasn't done for %llu s",
+                     stuck_ns() / 1000000000ull);
         }
     }
 }
@@ -478,7 +484,7 @@ void vk_lost_stop(const char* msg) {
     pm_lock(&lk);
     vk_checkpoint_dump("device lost"); /* the driver's fault, and the draw or dispatch that each queue reached */
     vk_ck_report();                    /* the pieces of work of checkpoints.c (vk_checkpoints=1) */
-    fatal("%s", msg);
+    fatal_as(SNX_ERROR_GPU_LOST, "%s", msg);
 }
 static void gsem_lost(void) { vk_lost_stop("vulkan: the GPU device was lost (driver reset or crash)"); }
 /* The graphics timeline read: 1 with the submissions done in *done. A lost device stops the game here, as
@@ -785,7 +791,7 @@ static u32 chunk_new(u32 ring, u64 size, int bar, u32 slot) {
                                        /* an indirect copy's list is read at its device address (owned.c) */
                                        (g_vk.has_copy_indirect ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0) |
                                        /* and global memory copies that SM86 programs read by address (gbuf_address) */
-                                       (g_vk.has_gbuf_address ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0),
+                                       (g_vk.has_gbuf_address || g_vk.cb_bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0),
                               .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     /* the ASTC stream on the compute queue reads staging and writes the readback ring (astc.c) */
     vk_both_queues(&bci.sharingMode, &bci.queueFamilyIndexCount, &bci.pQueueFamilyIndices);
@@ -1369,6 +1375,7 @@ static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo*
        sample their textures and its frame's staging and descriptor sets hold what they read */
     vk_astc_stream_submit();
     vk_render_end();
+    vk_mirror_submit_sync(); /* the mirror sync: the held pages written since the last submit, copied on the GPU */
     g_rec_unsafe++;
     Frame* f = &g_fr[g_cur];
     VkCommandBuffer cb = vk_cmd(); /* a submit with nothing recorded still has to wait and signal */
@@ -1805,7 +1812,8 @@ u32 vk_frame_slot(void) { return g_cur; }
 u32 vk_frame_cbs(void) { return g_fr[g_cur].ncb; }
 
 static _Atomic u32 g_desc_pools; /* the pools that exist: the GPU, recording and compute threads make them */
-VkDescriptorPool vk_desc_pool_new(u32 array_sets) {
+VkDescriptorPool vk_desc_pool_new(u32 array_sets) { return vk_desc_pool_make(array_sets, 0); }
+VkDescriptorPool vk_desc_pool_make(u32 array_sets, VkDescriptorPoolCreateFlags flags) {
     /* a thousand sets of the stage layout (gpu/vk/pipeline.c): a frame chains more pools when it needs them */
     static _Atomic u32
         said[3]; /* the line of each kind of pool once: compute's, a frame's, a frame's for more arrays */
@@ -1824,6 +1832,7 @@ VkDescriptorPool vk_desc_pool_new(u32 array_sets) {
             sz[4].descriptorCount, sz[5].descriptorCount, sz[6].descriptorCount);
     }
     ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    ci.flags = flags;
     ci.maxSets = 1024;
     ci.poolSizeCount = types;
     ci.pPoolSizes = sz;

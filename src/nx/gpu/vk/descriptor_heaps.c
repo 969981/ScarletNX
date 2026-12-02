@@ -626,6 +626,14 @@ u32 vk_descriptor_object_gen(u32 index) {
 static void object_forget(u64 object) {
     atomic_fetch_add_explicit(&g_object_gens[vk_descriptor_object_index(object)], 1, memory_order_release);
 }
+void vk_descriptor_forget_buffer_view(VkBufferView view) {
+#if VK_USE_64_BIT_PTR_DEFINES
+    object_forget((u64)(uintptr_t)view);
+#else
+    object_forget((u64)view);
+#endif
+    atomic_fetch_add_explicit(&g_forgets, 1, memory_order_release);
+}
 void vk_descriptor_heaps_forget_buffer(VkBuffer buffer) {
     object_forget(handle_key(buffer));
     atomic_fetch_add_explicit(&g_forgets, 1, memory_order_release);
@@ -781,10 +789,9 @@ int vk_descriptor_heaps_init(const VkPhysicalDeviceDescriptorHeapPropertiesEXT* 
         first += lasting_slots[k];
         lasting += L->stride[k] * lasting_slots[k];
     }
-    /* the texture table of SM86 programs past the lasting slots: one run of image slots, which lasts the run */
+    /* the texture table past the lasting slots: one run of image slots, which lasts the run */
     /* the table needs the windows (vk_pipeline_init, later): none where the setting turns them off */
-    int table = g_shader_sm86 && g_vk.has_table_features &&
-                g_settings.constant_buffer_windows != SNX_VK_CB_WINDOWS_OFF;
+    int table = g_vk.has_table_features && g_settings.constant_buffer_windows != SNX_VK_CB_WINDOWS_OFF;
     VkDeviceSize table_image = 0;
     const VkDeviceSize image_stride = snx_align_up(g_heaps.sizes[HEAP_IMAGE], g_heaps.alignment[HEAP_IMAGE]),
                        sampler_stride = snx_align_up(g_heaps.sizes[HEAP_SAMPLER], g_heaps.alignment[HEAP_SAMPLER]);

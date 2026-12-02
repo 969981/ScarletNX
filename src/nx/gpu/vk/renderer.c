@@ -24,7 +24,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "common/utilities/stats.h"
-#include "nx/runtime/platform/overlay.h"
+#include "common/utilities/overlay.h"
 #include "nx/runtime/platform/prepare_screen.h"
 #include "nx/runtime/guest_stats.h"
 #include "nx/gpu/vk/cb_dynamic.h"
@@ -232,6 +232,7 @@ static void vkr_mapping_end(void) {
     if (g_mapping_size) {
         vk_surf_mapping_changed(g_mapping_gva, g_mapping_size);
         vk_rt_remap_end();
+        vk_gmmu_table_changed(g_mapping_gva, g_mapping_size);
     }
     pend_remap(g_mapping_gva, g_mapping_size);
     g_mapping_size = 0;
@@ -270,27 +271,46 @@ static int vkr_start(void) {
 /* ------------------------------------------------------------ the front end's calls */
 /* a new epoch: the caches that trust what they checked in this one (buffers, constant buffers, shaders) check again */
 static void vkr_mem_may_have_changed(void) { vk_ww_new_epoch(); }
-static void vkr_draw_texture(const DsState* ds, const DrawTexture* t) {
-    vk_lock();
-    vk_render_draw_texture(ds, t);
+/* The draw records' hold of vk_lock, kept from one record to the next while the renderer thread runs them in a row
+   (vkr_record_end): a take and a let go of the lock for each draw were about 3% of that thread in one game's world.
+   Held: the hold the last record kept, which the next record takes as its own (rec_lock). It is let go when the next
+   record is not a draw record, when the ring has no next one, or when another thread waits for the lock
+   (vk_lock_keep) */
+static _Thread_local int t_rec_held;
+static void rec_lock(void) {
+    if (t_rec_held)
+        t_rec_held = 0;
+    else
+        vk_lock();
+}
+static void rec_unlock(void) { t_rec_held = 1; } /* vkr_record_end lets go or keeps it */
+static void vkr_record_end(int more) {
+    if (!t_rec_held) return;
+    if (more && vk_lock_keep()) return;
+    t_rec_held = 0;
     vk_unlock();
+}
+static void vkr_draw_texture(const DsState* ds, const DrawTexture* t) {
+    rec_lock();
+    vk_render_draw_texture(ds, t);
+    rec_unlock();
 }
 static void vkr_discard(const DsState* ds, u32 targets) {
-    vk_lock();
+    rec_lock();
     vk_render_discard(ds, targets);
-    vk_unlock();
+    rec_unlock();
 }
 static void vkr_clear(const DsState* ds, const DrawClear* c, const DrawOwner* o) {
-    vk_lock();
+    rec_lock();
     vk_render_clear(ds, c, o);
-    vk_unlock();
+    rec_unlock();
 }
 static void vkr_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
-    vk_lock();
+    rec_lock();
     g_draw_marks[DM_LOCKED] = DRAW_MARK();
     vk_render_draw(ds, dc, o);
     g_draw_marks[DM_UNLOCKING] = DRAW_MARK();
-    vk_unlock();
+    rec_unlock();
     g_draw_marks[DM_UNLOCKED] = DRAW_MARK();
 }
 static u32 vkr_host_program(int stage, const u32* spirv, size_t words, const ShaderInfo* si) {
@@ -305,9 +325,9 @@ static void vkr_samples_reset(u32 owner) {
     vk_unlock();
 }
 static int vkr_xfb_control(u32 owner_id, u64 control, u32 what, u32 stride, DrawOwner* owner) {
-    vk_lock();
+    rec_lock();
     int result = vk_render_xfb_control(owner_id, control, what, stride, owner);
-    vk_unlock();
+    rec_unlock();
     return result;
 }
 static void vkr_samples_enable(u32 owner, int on) {
@@ -1300,6 +1320,7 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
             vk_buf_frame_done_log();
             vk_lock_log();
             vk_mirror_diff_log();
+            vk_mirror_sync_log();
             {
                 /* what the caches hold, which vk_mem_trim keeps within the budget */
                 u32 nrt, ntex, nbuf, parked, none;
@@ -2005,6 +2026,7 @@ const Renderer vk_renderer = {
     .host_program = vkr_host_program,
     .discard = vkr_discard,
     .draw = vkr_draw,
+    .record_end = vkr_record_end,
     .xfb_control = vkr_xfb_control,
     .method_barrier = vkr_method_barrier,
     .blit = vkr_blit,

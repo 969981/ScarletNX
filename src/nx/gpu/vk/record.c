@@ -283,6 +283,7 @@ static void* list_push(RecFn fn, u64 size) {
 }
 /* room for a packet of size bytes of arguments, filled in and then made known by rec_commit */
 static void* rec_push(RecFn fn, u64 size) {
+    rec_run_end(); /* a run of draws pending (render.c) goes before any other command */
     if (t_list) {
         if (fn != barrier_run) barrier_flush();
         return list_push(fn, size);
@@ -624,6 +625,7 @@ static void vk_rec_begin_ring(VkCommandBuffer cb) {
     *(VkCommandBuffer*)rec_push(begin_run, sizeof cb) = cb;
 }
 void vk_rec_begin(VkCommandBuffer cb) {
+    rec_run_end();
     VkRecList* const paused = list_pause();
     vk_rec_begin_ring(cb);
     list_resume(paused);
@@ -689,7 +691,7 @@ static void submit_run(const void* p) {
         atomic_store_explicit(&g_gfx_queued, x->value, memory_order_release);
     if (r == VK_ERROR_DEVICE_LOST) {
         vk_ck_report();
-        fatal("vulkan: the GPU device was lost (driver reset or crash)");
+        fatal_as(SNX_ERROR_GPU_LOST, "vulkan: the GPU device was lost (driver reset or crash)");
     }
     VK_OK(r);
     /* a timeline of FFmpeg's never reaching its value would hang its decoder for good */
@@ -720,12 +722,14 @@ static void vk_rec_submit_ring(VkCommandBuffer up, VkCommandBuffer cb, const VkS
 }
 void vk_rec_submit(VkCommandBuffer up, VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw,
                    const VkSemaphoreSubmitInfo* s, u32 ns) {
+    rec_run_end();
     VkRecList* const paused = list_pause();
     vk_rec_submit_ring(up, cb, w, nw, s, ns);
     list_resume(paused);
 }
 
 void vk_rec_call(void (*fn)(const void* arg), const void* arg, u64 size) {
+    rec_run_end();
     if (!rec_enabled()) {
         fn(arg);
         return;
@@ -817,7 +821,7 @@ VkResult vk_rec_present_result(void) {
         const Name##Args* x = p;                                                                                       \
         vk##Name XARGS;                                                                                                \
     }                                                                                                                  \
-    void rec_##Name PARAMS {                                                                                           \
+    void rec_##Name PARAMS {                                                                                                   rec_run_end();                                                                                                 \
         if (!rec_on(cb)) {                                                                                             \
             vk##Name ARGS;                                                                                             \
             return;                                                                                                    \
@@ -854,6 +858,8 @@ VkResult vk_rec_present_result(void) {
    async_pipelines one still being made isn't waited for: its draws are dropped the same way (2) until a later frame
    binds it made, and only into targets the game regenerates every frame (rec_async_pass): elsewhere the bind
    waits. A new shader's compile, 60 to 400 ms on one driver, stalled the frame it first appeared in */
+int g_draw_run; /* render.c's draw run, under vk_lock */
+u64 g_rec_seq;  /* under vk_lock too (vk.h) */
 static int g_rec_unbound;
 static u64 g_rec_dropped, g_rec_skipped;
 static int g_rec_async; /* render.c's rec_async_pass: async_pipelines may skip the next draws */
@@ -894,6 +900,7 @@ static void color_blend_run(const void* p) {
     color_blend_set(x->cb, x->n, x->cba);
 }
 void rec_CmdSetColorBlendState(VkCommandBuffer cb, u32 n, const VkPipelineColorBlendAttachmentState* cba) {
+    rec_run_end();
     if (!rec_on(cb)) {
         color_blend_set(cb, n, cba);
         return;
@@ -905,6 +912,7 @@ void rec_CmdSetColorBlendState(VkCommandBuffer cb, u32 n, const VkPipelineColorB
     rec_commit();
 }
 void rec_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
+    rec_run_end();
     if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) {
         vk_descriptor_heaps_pipeline_state(0);
         vk_pipeline_bound(p);
@@ -1153,10 +1161,12 @@ static void rec_draw_mesh(const DrawMeshArgs* a) {
     rec_commit();
 }
 void rec_CmdDrawMeshTasks(VkCommandBuffer cb, u32 groups) {
+    rec_run_end();
     DrawMeshArgs a = {cb, VK_NULL_HANDLE, 0, groups, {g_rec_tag[0], g_rec_tag[1]}};
     rec_draw_mesh(&a);
 }
 void rec_CmdDrawMeshTasksIndirect(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off) {
+    rec_run_end();
     DrawMeshArgs a = {cb, buf, off, 0, {g_rec_tag[0], g_rec_tag[1]}};
     rec_draw_mesh(&a);
 }
@@ -1184,6 +1194,7 @@ static void draw_indirect_run(const void* p) {
 }
 void rec_CmdDrawIndirect(VkCommandBuffer cb, int indexed, VkBuffer buf, VkDeviceSize off, VkBuffer count_buf,
                          VkDeviceSize count_off, u32 max, u32 stride) {
+    rec_run_end();
     DrawIndirectArgs a = {cb, buf, count_buf, off, count_off, (indexed ? 1u : 0u) | (count_buf ? 2u : 0u), max,
                           stride, {g_rec_tag[0], g_rec_tag[1]}};
     if (!rec_on(cb)) {
@@ -1205,6 +1216,7 @@ static void index_buffer_run(const void* p) {
     vkCmdBindIndexBuffer(x->cb, x->buffer, x->at, x->type);
 }
 void rec_CmdBindIndexBuffer(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize at, VkIndexType type) {
+    rec_run_end();
     if (!rec_on(cb)) {
         vkCmdBindIndexBuffer(cb, buffer, at, type);
         return;
@@ -1259,11 +1271,13 @@ static void rec_CmdDispatchIndirect_raw(VkCommandBuffer cb, VkBuffer a1, VkDevic
     rec_commit();
 }
 void rec_CmdDispatch(VkCommandBuffer cb, u32 x, u32 y, u32 z) {
+    rec_run_end();
     int timed = vk_gpuprof_dispatch_begin(cb);
     rec_CmdDispatch_raw(cb, x, y, z, 0, 0);
     if (timed) vk_gpuprof_dispatch_end(cb);
 }
 void rec_CmdDispatchIndirect(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off) {
+    rec_run_end();
     int timed = vk_gpuprof_dispatch_begin(cb);
     rec_CmdDispatchIndirect_raw(cb, buf, off, 0, 0);
     if (timed) vk_gpuprof_dispatch_end(cb);
@@ -1271,12 +1285,14 @@ void rec_CmdDispatchIndirect(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off)
 /* the game's compute dispatches (compute.c) carry the program's key and code address, so a fault names its shader, and
    vk_gpu_profile sums their time by program */
 void rec_CmdDispatchKey(VkCommandBuffer cb, u32 x, u32 y, u32 z, u64 key, u64 addr) {
+    rec_run_end();
     vk_gpuprof_tag(key);
     int timed = vk_gpuprof_dispatch_begin(cb);
     rec_CmdDispatch_raw(cb, x, y, z, key, addr);
     if (timed) vk_gpuprof_dispatch_end(cb);
 }
 void rec_CmdDispatchIndirectKey(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, u64 key, u64 addr) {
+    rec_run_end();
     vk_gpuprof_tag(key);
     int timed = vk_gpuprof_dispatch_begin(cb);
     rec_CmdDispatchIndirect_raw(cb, buf, off, key, addr);
@@ -1337,6 +1353,7 @@ static void cond_run(const void* p) {
 }
 void rec_CmdBeginConditionalRenderingEXT(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off,
                                          VkConditionalRenderingFlagsEXT flags) {
+    rec_run_end();
     if (!rec_on(cb)) {
         cond_call(cb, buf, off, flags);
         return;
@@ -1366,6 +1383,7 @@ static void copy_indirect_call(const CopyIndirectArgs* x) {
 }
 static void copy_indirect_run(const void* p) { copy_indirect_call(p); }
 void rec_CmdCopyMemoryIndirectKHR(VkCommandBuffer cb, const VkCopyMemoryIndirectInfoKHR* info) {
+    rec_run_end();
     CopyIndirectArgs a = {cb, info->srcCopyFlags, info->dstCopyFlags, info->copyCount, info->copyAddressRange};
     /* timed for vk_gpu_profile as the copies it takes the place of are (rec_CmdCopyBuffer), its bytes in the GPU's
        list. Each ring's copy counts, as they do (rec_xfer) */
@@ -1403,6 +1421,7 @@ static void clamp_range_run(const void* p) {
     vkCmdSetDepthClampRangeEXT(x->cb, x->mode, &x->range);
 }
 void rec_CmdSetDepthClampRangeEXT(VkCommandBuffer cb, VkDepthClampModeEXT mode, const VkDepthClampRangeEXT* range) {
+    rec_run_end();
     if (!rec_on(cb)) {
         vkCmdSetDepthClampRangeEXT(cb, mode, range);
         return;
@@ -1412,6 +1431,7 @@ void rec_CmdSetDepthClampRangeEXT(VkCommandBuffer cb, VkDepthClampModeEXT mode, 
     rec_commit();
 }
 void rec_CmdSetBlendConstants(VkCommandBuffer cb, const float c[4]) {
+    rec_run_end();
     if (!rec_on(cb)) {
         vkCmdSetBlendConstants(cb, c);
         return;
@@ -1505,6 +1525,7 @@ static void heap_bind_run(const void* p) {
 }
 void rec_CmdBindDescriptorHeapsEXT(VkCommandBuffer cb, const VkBindHeapInfoEXT* resource,
                                   const VkBindHeapInfoEXT* sampler) {
+    rec_run_end();
     vk_descriptors_invalidate();
     HeapBindArgs args = {cb, *resource, *sampler};
     if (!rec_on(cb)) {
@@ -1536,6 +1557,7 @@ static _Atomic u64 g_set_binds;
 u64 vk_rec_set_binds(void) { return atomic_load_explicit(&g_set_binds, memory_order_relaxed); }
 void rec_CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, u32 first, u32 n,
                                const VkDescriptorSet* sets, u32 ndyn, const u32* dyn) {
+    rec_run_end();
     vk_descriptor_heaps_invalidate();
     atomic_fetch_add_explicit(&g_set_binds, 1, memory_order_relaxed);
     if (!rec_on(cb)) {
@@ -1576,6 +1598,7 @@ static void descriptor_buffer_run(const void* p) {
 }
 /* the frame's arena at buffer index 0, and the texture table's own buffer at index 1 where it has one (table, or 0) */
 void rec_CmdBindDescriptorBuffersEXT(VkCommandBuffer cb, VkDeviceAddress address, VkDeviceAddress table) {
+    rec_run_end();
     vk_descriptor_heaps_invalidate();
     DescriptorBufferArgs args = {cb, address, table};
     if (!rec_on(cb)) {
@@ -1601,12 +1624,14 @@ static void descriptor_offsets_run(const void* p) {
 }
 void rec_CmdSetDescriptorBufferOffsetsEXT(VkCommandBuffer cb, VkPipelineLayout layout, u32 first, u32 count,
                                          const VkDeviceSize* offsets) {
+    rec_run_end();
     rec_CmdSetDescriptorBufferOffsetsBP(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, first, count, offsets, 0);
 }
 /* the offsets of a set bound at another bind point: a compute pipeline's (vk_descriptors_bind_compute). buffer: the
    index of the bound descriptor buffer that the sets are in (rec_CmdBindDescriptorBuffersEXT) */
 void rec_CmdSetDescriptorBufferOffsetsBP(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, u32 first,
                                          u32 count, const VkDeviceSize* offsets, u32 buffer) {
+    rec_run_end();
     vk_descriptor_heaps_invalidate();
     DescriptorOffsetsArgs args = {
         .cb = cb, .layout = layout, .first = first, .count = count, .buffer = buffer, .bp = bp};
@@ -1641,6 +1666,7 @@ static void vb_run(const void* p) {
 }
 void rec_CmdBindVertexBuffers2(VkCommandBuffer cb, u32 first, u32 n, const VkBuffer* bufs, const VkDeviceSize* offs,
                                const VkDeviceSize* sizes, const VkDeviceSize* strides) {
+    rec_run_end();
     if (!rec_on(cb)) {
         vkCmdBindVertexBuffers2(cb, first, n, bufs, offs, sizes, strides);
         return;
@@ -1664,6 +1690,7 @@ void rec_CmdBindVertexBuffers2(VkCommandBuffer cb, u32 first, u32 n, const VkBuf
     rec_commit();
 }
 void rec_CmdBindVertexBuffers(VkCommandBuffer cb, u32 first, u32 n, const VkBuffer* bufs, const VkDeviceSize* offs) {
+    rec_run_end();
     rec_CmdBindVertexBuffers2(cb, first, n, bufs, offs, NULL, NULL);
 }
 
@@ -1680,6 +1707,7 @@ static void vertex_input_run(const void* p) {
 }
 void rec_CmdSetVertexInputEXT(VkCommandBuffer cb, u32 nb, const VkVertexInputBindingDescription2EXT* b, u32 na,
                               const VkVertexInputAttributeDescription2EXT* a) {
+    rec_run_end();
     if (!rec_on(cb)) {
         vkCmdSetVertexInputEXT(cb, nb, b, na, a);
         return;
@@ -1740,14 +1768,17 @@ static void xfb_rec(VkCommandBuffer cb, int what, u32 first, u32 n, const VkBuff
 }
 void rec_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer cb, u32 first, u32 n, const VkBuffer* bufs,
                                             const VkDeviceSize* offs, const VkDeviceSize* sizes) {
+    rec_run_end();
     xfb_rec(cb, 0, first, n, bufs, offs, sizes);
 }
 void rec_CmdBeginTransformFeedbackEXT(VkCommandBuffer cb, u32 first, u32 n, const VkBuffer* counters,
                                       const VkDeviceSize* offs) {
+    rec_run_end();
     xfb_rec(cb, 1, first, n, counters, offs, NULL);
 }
 void rec_CmdEndTransformFeedbackEXT(VkCommandBuffer cb, u32 first, u32 n, const VkBuffer* counters,
                                     const VkDeviceSize* offs) {
+    rec_run_end();
     xfb_rec(cb, 2, first, n, counters, offs, NULL);
 }
 
@@ -1778,24 +1809,28 @@ static void rec_array(RecFn fn, VkCommandBuffer cb, u32 first, u32 n, const void
     rec_commit();
 }
 void rec_CmdSetViewportWithCount(VkCommandBuffer cb, u32 n, const VkViewport* v) {
+    rec_run_end();
     if (!rec_on(cb))
         vkCmdSetViewportWithCount(cb, n, v);
     else
         rec_array(viewport_run, cb, ~0u, n, v, n * sizeof *v);
 }
 void rec_CmdSetViewport(VkCommandBuffer cb, u32 first, u32 n, const VkViewport* v) {
+    rec_run_end();
     if (!rec_on(cb))
         vkCmdSetViewport(cb, first, n, v);
     else
         rec_array(viewport_run, cb, first, n, v, n * sizeof *v);
 }
 void rec_CmdSetScissorWithCount(VkCommandBuffer cb, u32 n, const VkRect2D* r) {
+    rec_run_end();
     if (!rec_on(cb))
         vkCmdSetScissorWithCount(cb, n, r);
     else
         rec_array(scissor_run, cb, ~0u, n, r, n * sizeof *r);
 }
 void rec_CmdSetScissor(VkCommandBuffer cb, u32 first, u32 n, const VkRect2D* r) {
+    rec_run_end();
     if (!rec_on(cb))
         vkCmdSetScissor(cb, first, n, r);
     else
@@ -1884,6 +1919,7 @@ static void rec_CmdCopyBuffer_raw(VkCommandBuffer cb, VkBuffer src, VkBuffer dst
     rec_commit();
 }
 void rec_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, u32 n, const VkBufferCopy* r) {
+    rec_run_end();
     /* timed for vk_gpu_profile by where it was recorded */
     int timed = vk_gpuprof_profiled(cb) &&
                 vk_gpuprof_op_begin(cb, VK_OP_COPY,
@@ -1903,6 +1939,7 @@ static void rec_CmdCopyImage_raw(VkCommandBuffer cb, VkImage src, VkImageLayout 
 }
 void rec_CmdCopyImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, u32 n,
                       const VkImageCopy* r) {
+    rec_run_end();
     /* timed for vk_gpu_profile by where it was recorded */
     int timed = vk_gpuprof_profiled(cb) &&
                 vk_gpuprof_op_begin(cb, VK_OP_IMAGE,
@@ -1921,6 +1958,7 @@ static void xfer_end(VkCommandBuffer cb, int timed) {
 }
 void rec_CmdBlitImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, u32 n,
                       const VkImageBlit* r, VkFilter filter) {
+    rec_run_end();
     int timed = xfer_begin(cb, VK_OP_BLIT, __builtin_return_address(0), 0);
     if (!rec_on(cb))
         vkCmdBlitImage(cb, src, sl, dst, dl, n, r, filter);
@@ -1932,6 +1970,7 @@ void rec_CmdBlitImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage
 }
 void rec_CmdResolveImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, u32 n,
                          const VkImageResolve* r) {
+    rec_run_end();
     int timed = xfer_begin(cb, VK_OP_RESOLVE, __builtin_return_address(0), 0);
     if (!rec_on(cb))
         vkCmdResolveImage(cb, src, sl, dst, dl, n, r);
@@ -1952,6 +1991,7 @@ static void rec_CmdCopyBufferToImage_raw(VkCommandBuffer cb, VkBuffer src, VkIma
 }
 void rec_CmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout dl, u32 n,
                               const VkBufferImageCopy* r) {
+    rec_run_end();
     /* timed for vk_gpu_profile by where it was recorded */
     int timed = vk_gpuprof_profiled(cb) &&
                 vk_gpuprof_op_begin(cb, VK_OP_TO_IMAGE,
@@ -1970,6 +2010,7 @@ static void rec_CmdCopyImageToBuffer_raw(VkCommandBuffer cb, VkImage src, VkImag
 }
 void rec_CmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkBuffer dst, u32 n,
                               const VkBufferImageCopy* r) {
+    rec_run_end();
     /* timed for vk_gpu_profile by where it was recorded */
     int timed = vk_gpuprof_profiled(cb) &&
                 vk_gpuprof_op_begin(cb, VK_OP_TO_BUFFER,
@@ -1979,6 +2020,7 @@ void rec_CmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkImageLayout sl,
 }
 void rec_CmdClearColorImage(VkCommandBuffer cb, VkImage img, VkImageLayout l, const VkClearColorValue* c, u32 n,
                             const VkImageSubresourceRange* r) {
+    rec_run_end();
     int timed = xfer_begin(cb, VK_OP_CLEAR, __builtin_return_address(0), 0);
     if (!rec_on(cb))
         vkCmdClearColorImage(cb, img, l, c, n, r);
@@ -1990,6 +2032,7 @@ void rec_CmdClearColorImage(VkCommandBuffer cb, VkImage img, VkImageLayout l, co
 }
 void rec_CmdClearDepthStencilImage(VkCommandBuffer cb, VkImage img, VkImageLayout l, const VkClearDepthStencilValue* c,
                                    u32 n, const VkImageSubresourceRange* r) {
+    rec_run_end();
     int timed = xfer_begin(cb, VK_OP_CLEAR, __builtin_return_address(0), 0);
     if (!rec_on(cb))
         vkCmdClearDepthStencilImage(cb, img, l, c, n, r);
@@ -2010,6 +2053,7 @@ static void fill_run(const void* p) {
     vkCmdFillBuffer(x->cb, x->buf, x->off, x->size, x->data);
 }
 void rec_CmdFillBuffer(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, VkDeviceSize size, u32 data) {
+    rec_run_end();
     /* its bytes where they are known: VK_WHOLE_SIZE counts none */
     int timed = xfer_begin(cb, VK_OP_FILL, __builtin_return_address(0), size == VK_WHOLE_SIZE ? 0 : size);
     if (!rec_on(cb))
@@ -2033,6 +2077,7 @@ static void clear_att_run(const void* p) {
                           (const void*)(a + REC_AL(x->na * sizeof(VkClearAttachment))));
 }
 void rec_CmdClearAttachments(VkCommandBuffer cb, u32 na, const VkClearAttachment* a, u32 nr, const VkClearRect* r) {
+    rec_run_end();
     if (!rec_on(cb)) {
         vkCmdClearAttachments(cb, na, a, nr, r);
         return;
@@ -2137,6 +2182,7 @@ static VkPipelineStageFlags2 barrier_stages(const VkDependencyInfo* d, int secon
     return st;
 }
 void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo* d) {
+    rec_run_end();
     if (rec_on(cb)) g_rec_barriers++;
     if (!rec_on(cb) || barrier_chained(d)) {
         if (rec_on(cb)) {
@@ -2204,6 +2250,7 @@ static void rendering_run(const void* p) {
     vkCmdBeginRendering(x->cb, &ri);
 }
 void rec_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri) {
+    rec_run_end();
     vk_ck(cb, VK_CK_PASS, ri->renderArea.extent.width, ri->renderArea.extent.height, ri->colorAttachmentCount, 0);
     /* a shading rate attachment alone goes in the packet */
     const VkRenderingFragmentShadingRateAttachmentInfoKHR* rate = ri->pNext;
@@ -2267,10 +2314,17 @@ static RecPools g_rpools[VK_FRAMES];
 /* stand-ins handed out in each slot since its reset (the GPU thread's count): atomic, as both of draw_batches=2's
    threads make sets with no share lock (vk_rec_new_set) */
 static _Atomic u32 g_frame_sets[VK_FRAMES];
+/* the frame (plus 1) each slot was last reset for (vk_rec_frame_reset): a set that lasts, used in an earlier frame of
+   the slot, is free */
+static u64 g_slot_reset[VK_FRAMES];
 
 static int rec_set_standin(VkDescriptorSet s) { return ((u64)(uintptr_t)s & ~(u64)(REC_SETS - 1)) == REC_STANDIN; }
+static int rec_set_lasting(VkDescriptorSet s);
+static VkDescriptorSet rec_lasting_real(VkDescriptorSet s);
 static VkDescriptorSet rec_set_real(VkDescriptorSet s) {
-    return rec_set_standin(s) ? g_rset[(u64)(uintptr_t)s & (REC_SETS - 1)] : s;
+    return rec_set_standin(s)   ? g_rset[(u64)(uintptr_t)s & (REC_SETS - 1)]
+           : rec_set_lasting(s) ? rec_lasting_real(s)
+                                : s;
 }
 /* count sets of layout from slot f's pools into sets: count, or 1 when a fresh pool can't hold that many, 0 when none */
 static u32 rec_alloc_n(RecPools* f, VkDescriptorSetLayout layout, VkDescriptorSet* sets, u32 count) {
@@ -2321,6 +2375,7 @@ static void frame_reset_run(const void* p) {
 }
 void vk_rec_frame_reset(u32 slot) {
     atomic_store_explicit(&g_frame_sets[slot], 0, memory_order_relaxed);
+    g_slot_reset[slot] = vk_frame_id() + 1; /* the sets that last, used in the slot's earlier frames, are free */
     if (g_rec <= 0) return;
     *(u32*)rec_push(frame_reset_run, sizeof slot) = slot;
     rec_commit();
@@ -2375,18 +2430,9 @@ typedef struct {
     u32 n, slot, id;
     VkDescriptorSetLayout layout;
 } NewSetArgs;
-static void new_set_run(const void* p) {
-    const NewSetArgs* x = p;
-    /* the packet is the recording thread's now: the copied writes are pointed at their copied descriptors in place */
-    VkWriteDescriptorSet* w = (VkWriteDescriptorSet*)((u8*)p + REC_AL(sizeof *x));
-    const u8* pinfo = (const u8*)w + REC_AL(x->n * sizeof *w); /* the descriptors vk_rec_new_set copied into the packet */
-    VkDescriptorSet set = rec_alloc(&g_rpools[x->slot], x->layout);
-    g_rset[x->id] = set;
-    if (!set) {
-        LOG_LIMIT(1, "vulkan: a frame used all its descriptor pools (draws are drawn without their resources)\n");
-        return;
-    }
-    for (u32 i = 0; i < x->n; i++) {
+/* set's writes w, with their descriptors at pinfo (a packet's copies), into the batch */
+static void rec_set_write(VkDescriptorSet set, u32 n, const VkWriteDescriptorSet* w, const u8* pinfo) {
+    for (u32 i = 0; i < n; i++) {
         u64 isize = write_info_size(&w[i]);
         if (g_desc_batch.n == DESC_BATCH_WRITES || g_desc_batch.ibytes + REC_AL(isize) > DESC_BATCH_BYTES)
             desc_batch_flush();
@@ -2402,18 +2448,42 @@ static void new_set_run(const void* p) {
         pinfo += REC_AL(isize);
     }
 }
+static void new_set_run(const void* p) {
+    const NewSetArgs* x = p;
+    /* the packet is the recording thread's now: the copied writes are pointed at their copied descriptors in place */
+    const VkWriteDescriptorSet* w = (const VkWriteDescriptorSet*)((const u8*)p + REC_AL(sizeof *x));
+    const u8* pinfo = (const u8*)w + REC_AL(x->n * sizeof *w); /* the descriptors vk_rec_new_set copied into the packet */
+    VkDescriptorSet set = rec_alloc(&g_rpools[x->slot], x->layout);
+    g_rset[x->id] = set;
+    if (!set) {
+        LOG_LIMIT(1, "vulkan: a frame used all its descriptor pools (draws are drawn without their resources)\n");
+        return;
+    }
+    rec_set_write(set, x->n, w, pinfo);
+}
+/* the packet of a set's writes: the args, then the writes, then a copy of each write's descriptors */
+static void* rec_set_packet(RecFn fn, u64 args, u32 n, const VkWriteDescriptorSet* w) {
+    u64 size = REC_AL(args) + REC_AL(n * sizeof *w);
+    for (u32 i = 0; i < n; i++) size += REC_AL(write_info_size(&w[i]));
+    void* x = rec_push(fn, size);
+    VkWriteDescriptorSet* c = (VkWriteDescriptorSet*)((u8*)x + REC_AL(args));
+    u8* info = (u8*)c + REC_AL(n * sizeof *c);
+    memcpy(c, w, n * sizeof *w);
+    for (u32 i = 0; i < n; i++) {
+        u64 s = write_info_size(&w[i]);
+        memcpy(info, write_info(&w[i]), s);
+        info += REC_AL(s);
+    }
+    return x;
+}
 VkDescriptorSet vk_rec_new_set(VkDescriptorSetLayout layout, u32 n, const VkWriteDescriptorSet* w) {
     vk_shared_note(18);
-    u64 size = REC_AL(sizeof(NewSetArgs)) + REC_AL(n * sizeof *w);
     int chained = 0;
     /* a slot's pools are reset when its frame starts, in the first vk_cmd (frame_recycle): before the frame's first
        set is made from them, not after it, which freed the set its draw then bound */
     vk_cmd();
     u32 slot = vk_frame_slot();
-    for (u32 i = 0; i < n; i++) {
-        size += REC_AL(write_info_size(&w[i]));
-        chained |= w[i].pNext != NULL;
-    }
+    for (u32 i = 0; i < n; i++) chained |= w[i].pNext != NULL;
     if (g_rec <= 0 || chained) { /* allocated and written here, from the frame's own pools, which both threads share */
         vk_share_lock();
         VkDescriptorSet set = vk_desc_alloc(layout);
@@ -2429,20 +2499,191 @@ VkDescriptorSet vk_rec_new_set(VkDescriptorSetLayout layout, u32 n, const VkWrit
         vk_share_unlock();
         return set;
     }
-    NewSetArgs* x = rec_push(new_set_run, size);
-    VkWriteDescriptorSet* c = (VkWriteDescriptorSet*)((u8*)x + REC_AL(sizeof *x));
-    u8* info = (u8*)c + REC_AL(n * sizeof *c);
     u32 id = atomic_fetch_add_explicit(&g_rset_next, 1, memory_order_relaxed) & (REC_SETS - 1);
+    NewSetArgs* x = rec_set_packet(new_set_run, sizeof(NewSetArgs), n, w);
     *x = (NewSetArgs){n, slot, id, layout};
-    memcpy(c, w, n * sizeof *w);
-    for (u32 i = 0; i < n; i++) {
-        u64 s = write_info_size(&w[i]);
-        memcpy(info, write_info(&w[i]), s);
-        info += REC_AL(s);
-    }
     atomic_fetch_add_explicit(&g_frame_sets[slot], 1, memory_order_relaxed);
     rec_commit();
     return (VkDescriptorSet)(uintptr_t)(REC_STANDIN | id);
+}
+
+/* Sets that last from frame to frame: a set whose writes an earlier frame made is bound again, where the cache of
+   the frame's sets (render.c desc_set_cached) makes it new. In one game's world 1,900 sets a present were new, and 85%
+   of them an earlier frame had made with the same writes. An entry keeps the generations of the objects its writes
+   name (vk_descriptor_object_gen): a forget of one, before its handle can come back, ends it. It names the frame that
+   used it last, and is written again only after that frame's slot was reset (its work is done). The sets come from
+   pools of the recording thread that free single sets, and their stand-ins (REC_LASTING_TAG) stay the entry's while it
+   lasts. The renderer thread alone makes and finds them */
+#define REC_LASTING         (1u << 14)
+#define REC_LASTING_TAG     0x5EC6000000000000ull
+#define REC_LASTING_OBJECTS 12
+#define REC_LASTING_POOLS   32
+typedef struct {
+    u64 h0, h1;
+    u64 used;    /* the frame (vk_frame_id) that used it last plus 1, 0 for none */
+    u64 forgets; /* vk_descriptor_heaps_forgets when its objects were last found whole: none went since, none to ask */
+    u32 slot, n; /* that frame's slot, and the objects it names: 0 for an empty entry */
+} RecLasting;
+static RecLasting g_rlast[REC_LASTING];
+/* each entry's objects and their generations, asked only when an object went since the entry's last look */
+static struct {
+    u32 obj[REC_LASTING_OBJECTS], gen[REC_LASTING_OBJECTS];
+} g_rlast_obj[REC_LASTING];
+/* the recording thread's side: each entry's set, its layout, and whether it came from a frame's pools as no lasting
+   pool had room (bad: the renderer thread then lets the entry go) */
+static struct {
+    VkDescriptorSet set;
+    VkDescriptorSetLayout layout;
+    u64 bindings; /* the bindings its writes cover: a write in place covers them all, or names an object gone */
+    u32 pool;
+    u8 framed;
+} g_rlast_set[REC_LASTING];
+static _Atomic u8 g_rlast_bad[REC_LASTING];
+static VkDescriptorPool g_rlast_pool[REC_LASTING_POOLS];
+static u32 g_rlast_npool;
+static u64 g_rlast_stats[5]; /* found, made, ended by a forget, no free entry, looks at the objects */
+static int rec_set_lasting(VkDescriptorSet s) {
+    return ((u64)(uintptr_t)s & ~(u64)(REC_LASTING - 1)) == REC_LASTING_TAG;
+}
+typedef struct {
+    u32 n, slot, k;
+    VkDescriptorSetLayout layout;
+} LastingArgs;
+static void lasting_set_run(const void* p) {
+    const LastingArgs* x = p;
+    const VkWriteDescriptorSet* w = (const VkWriteDescriptorSet*)((const u8*)p + REC_AL(sizeof *x));
+    const u8* pinfo = (const u8*)w + REC_AL(x->n * sizeof *w);
+    typeof(g_rlast_set[0])* e = &g_rlast_set[x->k];
+    /* the bindings the writes cover, each one element whole: else none in place (~0) */
+    u64 bindings = 0;
+    for (u32 i = 0; i < x->n && bindings != ~0ull; i++)
+        bindings = w[i].dstBinding < 64 && !w[i].dstArrayElement && w[i].descriptorCount == 1
+                       ? bindings | 1ull << w[i].dstBinding
+                       : ~0ull;
+    /* The entry's last frame is done: its set is written again in place where the writes cover the bindings its last
+       ones did, else freed for a new one. A descriptor left from the last writes names an object that can go while a
+       command buffer binds the set, which ends the command buffer (the validation layer found it of the guest memory
+       imports, uma.c gone_out). One from a frame's pools went with their reset */
+    if (e->set && (e->framed || e->layout != x->layout || e->bindings != bindings || bindings == ~0ull)) {
+        if (!e->framed) {
+            desc_batch_flush();
+            vkFreeDescriptorSets(g_vk.dev, g_rlast_pool[e->pool], 1, &e->set);
+        }
+        e->set = VK_NULL_HANDLE;
+    }
+    for (u32 i = 0; !e->set && i <= g_rlast_npool && i < REC_LASTING_POOLS; i++) {
+        if (i == g_rlast_npool) {
+            if (!(g_rlast_pool[i] = vk_desc_pool_make(0, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT))) break;
+            g_rlast_npool++;
+        }
+        VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                          .descriptorPool = g_rlast_pool[i],
+                                          .descriptorSetCount = 1,
+                                          .pSetLayouts = &x->layout};
+        if (vkAllocateDescriptorSets(g_vk.dev, &ai, &e->set) != VK_SUCCESS) e->set = VK_NULL_HANDLE;
+        e->pool = i;
+        e->framed = 0;
+    }
+    if (!e->set) {
+        e->set = rec_alloc(&g_rpools[x->slot], x->layout);
+        e->framed = 1;
+        atomic_store_explicit(&g_rlast_bad[x->k], 1, memory_order_release);
+        LOG_LIMIT(1, "vulkan: the pools of descriptor sets that last are full: a set is the frame's alone\n");
+    }
+    e->layout = x->layout;
+    e->bindings = bindings;
+    if (e->set) rec_set_write(e->set, x->n, w, pinfo);
+}
+/* the objects the writes name, as generation counters: 0 where they are more than an entry keeps */
+static u32 lasting_objects(u32 n, const VkWriteDescriptorSet* w, u32* obj) {
+    u32 m = 0;
+    for (u32 i = 0; i < n; i++)
+        for (u32 j = 0; j < w[i].descriptorCount; j++) {
+            u64 key = 0;
+            switch (w[i].descriptorType) {
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+                    key = (u64)(uintptr_t)w[i].pBufferInfo[j].buffer;
+                    break;
+                case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+                case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: key = (u64)(uintptr_t)w[i].pTexelBufferView[j]; break;
+                /* samplers last the run (the sampler cache keeps them) */
+                default: key = (u64)(uintptr_t)w[i].pImageInfo[j].imageView;
+            }
+            if (!key) continue;
+            const u32 o = vk_descriptor_object_index(key);
+            u32 k = 0;
+            while (k < m && obj[k] != o) k++;
+            if (k < m) continue;
+            if (m == REC_LASTING_OBJECTS) return 0;
+            obj[m++] = o;
+        }
+    return m ? m : REC_LASTING_OBJECTS + 1; /* none named: a set of null descriptors lasts too */
+}
+static int lasting_free(const RecLasting* e) { return !e->used || g_slot_reset[e->slot] > e->used; }
+VkDescriptorSet vk_rec_lasting_find(VkDescriptorSetLayout layout, const u64 hash[2]) {
+    if (g_rec <= 0 || vk_dslayout_arrays(layout)) return VK_NULL_HANDLE;
+    vk_cmd(); /* as vk_rec_new_set: the slot is reset before its frame's first set */
+    const u32 way = (u32)(hash[0] >> 20) & (REC_LASTING - 2); /* an even entry and the one after it */
+    const u64 forgets = vk_descriptor_heaps_forgets(); /* before the generations: a forget after it moves it */
+    for (u32 k = way; k < way + 2; k++) {
+        RecLasting* e = &g_rlast[k];
+        if (!e->n || e->h0 != hash[0] || e->h1 != hash[1]) continue;
+        const u32 m = e->n > REC_LASTING_OBJECTS || e->forgets == forgets ? 0 : e->n; /* past the objects: none */
+        u32 j = 0;
+        g_rlast_stats[4] += m != 0;
+        while (j < m && vk_descriptor_object_gen(g_rlast_obj[k].obj[j]) == g_rlast_obj[k].gen[j]) j++;
+        e->forgets = forgets;
+        if (j < m || atomic_load_explicit(&g_rlast_bad[k], memory_order_acquire)) {
+            e->n = 0; /* free once its last frame is done */
+            g_rlast_stats[2]++;
+            continue;
+        }
+        e->used = vk_frame_id() + 1;
+        e->slot = vk_frame_slot();
+        g_rlast_stats[0]++;
+        return (VkDescriptorSet)(uintptr_t)(REC_LASTING_TAG | k);
+    }
+    return VK_NULL_HANDLE;
+}
+VkDescriptorSet vk_rec_lasting_make(VkDescriptorSetLayout layout, u32 n, const VkWriteDescriptorSet* w,
+                                    const u64 hash[2]) {
+    if (g_rec <= 0 || vk_dslayout_arrays(layout)) return VK_NULL_HANDLE;
+    for (u32 i = 0; i < n; i++)
+        if (w[i].pNext) return VK_NULL_HANDLE;
+    vk_cmd();
+    const u32 slot = vk_frame_slot();
+    const u64 used = vk_frame_id() + 1, forgets = vk_descriptor_heaps_forgets();
+    const u32 way = (u32)(hash[0] >> 20) & (REC_LASTING - 2);
+    RecLasting *a = &g_rlast[way], *b = a + 1;
+    RecLasting* e = lasting_free(a) && (!lasting_free(b) || a->used <= b->used) ? a : lasting_free(b) ? b : NULL;
+    u32 obj[REC_LASTING_OBJECTS];
+    const u32 nobj = e ? lasting_objects(n, w, obj) : 0;
+    if (!nobj) {
+        g_rlast_stats[3] += e == NULL;
+        return VK_NULL_HANDLE;
+    }
+    const u32 k = (u32)(e - g_rlast);
+    *e = (RecLasting){.h0 = hash[0], .h1 = hash[1], .used = used, .forgets = forgets, .slot = slot, .n = nobj};
+    for (u32 j = 0; j < nobj && j < REC_LASTING_OBJECTS; j++) {
+        g_rlast_obj[k].obj[j] = obj[j];
+        g_rlast_obj[k].gen[j] = vk_descriptor_object_gen(obj[j]);
+    }
+    atomic_store_explicit(&g_rlast_bad[k], 0, memory_order_relaxed);
+    LastingArgs* x = rec_set_packet(lasting_set_run, sizeof(LastingArgs), n, w);
+    *x = (LastingArgs){n, slot, k, layout};
+    rec_commit();
+    g_rlast_stats[1]++;
+    return (VkDescriptorSet)(uintptr_t)(REC_LASTING_TAG | k);
+}
+static VkDescriptorSet rec_lasting_real(VkDescriptorSet s) {
+    return g_rlast_set[(u64)(uintptr_t)s & (REC_LASTING - 1)].set;
+}
+void vk_rec_lasting_stats(u64 out[5]) {
+    memcpy(out, g_rlast_stats, sizeof g_rlast_stats);
+    memset(g_rlast_stats, 0, sizeof g_rlast_stats);
 }
 
 /* the command kinds the recording thread drained since the last report, by name, most first: where its time (the ring

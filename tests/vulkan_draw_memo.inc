@@ -251,7 +251,7 @@ static int life_event(GpuChannel* channel, int ev) {
 }
 /* the counts a run added */
 typedef struct {
-    u64 past, views, samplers, sets, differs;
+    u64 past, mirrored, views, samplers, sets, differs;
 } LifeCounts;
 /* the sequence with draw_state_check as given, each draw into a target of its own cleared red: their pixels (0, 0) into
    px */
@@ -273,6 +273,7 @@ static int life_sequence(GpuChannel* channel, int tex, const u8* events, u32 n, 
     vk_ww_new_epoch();
     VkDrawCounts before;
     vk_draw_counts(&before);
+    const u64 banks_before = vk_mirror_banks_served();
     for (u32 i = 0; i < n; i++) {
         const u64 target = MEMO_GPU + 0x20000 + i * 0x4000;
         CHECK(!life_event(channel, events[i]));
@@ -299,6 +300,7 @@ static int life_sequence(GpuChannel* channel, int tex, const u8* events, u32 n, 
     VkDrawCounts after;
     vk_draw_counts(&after);
     counts->past = after.cb[VK_CB_PAST_SUBMIT] - before.cb[VK_CB_PAST_SUBMIT];
+    counts->mirrored = vk_mirror_banks_served() - banks_before;
     counts->views = after.tex[VK_TEX_VIEW_KEPT] - before.tex[VK_TEX_VIEW_KEPT];
     counts->samplers = after.tex[VK_TEX_SAMPLER_KEPT] - before.tex[VK_TEX_SAMPLER_KEPT];
     counts->sets = after.sets_last - before.sets_last;
@@ -343,15 +345,22 @@ static int life_case(GpuChannel* channel, const char* what, int tex, const u8* e
     }
     int counted = !counts[0].differs && !counts[1].differs;
     for (int run = 0; run < 2; run++) {
-        if (keeps & 1) counted &= counts[run].past != 0;
-        if (keeps & 2) counted &= counts[run].views != 0 && counts[run].samplers != 0;
+        /* a bank that the GPU mirror serves is taken at the mirror's address, where it stays past a submission with
+           no entry of the draw's own kept for it: only the run with draw_state_check=1 looks it up so */
+        if (keeps & 1) counted &= counts[run].past != 0 || (!run && counts[run].mirrored != 0);
+        /* with the texture table, a draw's textures come through the table and the pool map, which keep no views or
+           samplers of the draw's own: only the run with draw_state_check=1 looks them up so */
+        const int own_views = run || !g_spirv_translate.tex_table;
+        if ((keeps & 2) && own_views) counted &= counts[run].views != 0 && counts[run].samplers != 0;
         if (keeps & 4) counted &= counts[run].sets != 0;
     }
     if (!counted)
         fprintf(stderr,
-                "draw memo, %s: kept past a submission %llu and %llu; views %llu and %llu; samplers %llu and %llu; "
-                "last sets %llu and %llu; differences %llu and %llu (keeps %d)\n",
+                "draw memo, %s: kept past a submission %llu and %llu, taken from the GPU mirror %llu and %llu; views "
+                "%llu and %llu; samplers %llu and %llu; last sets %llu and %llu; differences %llu and %llu (keeps "
+                "%d)\n",
                 what, (unsigned long long)counts[0].past, (unsigned long long)counts[1].past,
+                (unsigned long long)counts[0].mirrored, (unsigned long long)counts[1].mirrored,
                 (unsigned long long)counts[0].views, (unsigned long long)counts[1].views,
                 (unsigned long long)counts[0].samplers, (unsigned long long)counts[1].samplers,
                 (unsigned long long)counts[0].sets, (unsigned long long)counts[1].sets,
@@ -631,7 +640,7 @@ static int gens_way_again(GpuChannel* channel, u64 header_cpu) {
     CHECK(!gens_draw(channel, 191, "the first pool again", &d));
     return 0;
 }
-static int memo_gens_cases(GpuChannel* channel) {
+static int memo_gens_cases_(GpuChannel* channel) {
     if (vk_uma()) {
         puts("SKIP memo generations: memory is shared with the CPU, where a dispatch writes in place");
         return 0;
@@ -735,6 +744,15 @@ static int memo_gens_cases(GpuChannel* channel) {
            "texture's memory and header written by the CPU and by a dispatch drawn new\n",
            tracking ? "" : " (the CPU's not: no write tracking)");
     return 0;
+}
+/* The memo's own counts, so with the texture entries of tex_ix (option B, on by default) off: those take a texture
+   with no lookup of the memo */
+static int memo_gens_cases(GpuChannel* channel) {
+    const int ix = g_settings.tex_ix;
+    g_settings.tex_ix = 0;
+    const int r = memo_gens_cases_(channel);
+    g_settings.tex_ix = ix;
+    return r;
 }
 
 /* A draw's fragment key kept from the draw before where its texture lies over a render target without being it

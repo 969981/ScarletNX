@@ -162,6 +162,9 @@ typedef struct {
     int has_dynamic_stride; /* a binding's stride is dynamic state, which MoltenVK refuses: a pipeline holds it then */
     /* a test's: linked pipelines are never optimized, so every draw binds the link (pipeline.c) */
     int gpl_hold;
+    /* a test's: no pipeline names the formats a vertex program fetches (PipeKey.vs_fetch stays zero), so the
+       program takes them from each draw's record */
+    int fetch_unnamed;
     /* per pipeline, exact zero/default components for out-of-range vertex fetches: only where device-wide
        robustBufferAccess2 (robust_buffer2) does not already give them */
     int has_vertex_robustness2;
@@ -226,6 +229,9 @@ typedef struct {
     /* bufferDeviceAddress and shaderInt64 for an SM86 game: global memory by device address (ShCaps.gbuf_address)
        may be on, and the buffers its bindings come from get device addresses */
     int has_gbuf_address;
+    /* the vk_cb_bda setting where the device has bufferDeviceAddress and 64-bit integers: the buffers a constant
+       buffer can be in get device addresses, and vk_pipeline_init decides with the other caps (ShCaps.cb_bda) */
+    int cb_bda;
     int feedback_mode; /* VK_FEEDBACK_*: how a draw reads a color target it writes, at its own pixel (device.c) */
     /* VK_EXT_conditional_rendering: a render enable comparing a samples-passed count not known yet with zero
        predicates its draws on the GPU (gpu/vk/query.c) instead of waiting for the count */
@@ -391,6 +397,11 @@ int vk_trylock(void);    /* vk_lock unless another thread holds it: 1 when taken
 u32 vk_lock_owner(void); /* the thread (plat_tid) holding vk_lock, 0 when none */
 void vk_lock_log(void);  /* the contended waits since the last report, by where the holder took it */
 int vk_lock_held(void);  /* this thread holds vk_lock */
+/* The outermost hold kept past its end, as if let go and taken again at once: what the outermost vk_unlock does
+   before it lets go is done, and the lock stays this thread's. 0 when it can't be kept, and nothing is done: a hold
+   inside another, a thread that waits for the lock, or events that vk_release_events must signal with no lock held.
+   The caller then lets go with vk_unlock */
+int vk_lock_keep(void);
 void vk_lock_lend(int on);
 /* the share lock of split runs (draw_batches=2, share_wrap.h): on while a run is split, and each call's take */
 void vk_share_active(int on);
@@ -588,6 +599,11 @@ int vk_image_sparse_move_end(VkImage img, DevMem a, DevMem to);
 /* the sparse binds waiting in the batch go to the queue now: a batch binds a range once, and a move's binds go after
    them */
 void vk_sparse_batch_flush(void);
+/* the last sparse batch that the GPU did, and until batch is done (given to the queue first if it is still in the
+   batch that collects the binds): 0 when the device was lost. A bind that goes to the queue directly
+   (vk_host_bind_sparse) over a range that a batch still to come unbinds must wait for that batch */
+u64 vk_sparse_batch_done(void);
+int vk_sparse_batch_wait(u64 batch);
 u64 vk_image_sparse_level_bytes(VkImage img, u32 levels);
 void vk_sparse_stats(u64* binds, u64* bind_ns); /* statistics: sparse binds, and the host's wait for them */
 /* statistics: the blocks and mip tails with memory now of an image of either kind above, 0 for another image */
@@ -604,7 +620,8 @@ int vk_uma_choose(int has_import, int has_ahb, int has_placed, int has_dmabuf);
 /* what vk_uma_choose takes for vk_memory want (0 auto, 1 copy, 2 UMA) and uma_memory how (0 auto, 1 imported only, 2
    moved only) on a device of model VK_MEM_*, where guest memory can move into dma-bufs (has_dmabuf) and the driver's
    imports cost each submission (dear): VK_UMA_WITH_* */
-int vk_uma_way(int want, int how, int model, int has_import, int has_ahb, int has_dmabuf, int dear, int host_discrete);
+int vk_uma_way(int want, int how, int model, int has_import, int has_ahb, int has_dmabuf, int dear, int host_discrete,
+               int capture);
 void vk_uma_init(void); /* after it */
 int vk_uma(void);       /* guest ranges are read in place where they can be */
 int vk_uma_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off);
@@ -676,6 +693,42 @@ int vk_uma_pending_cpu(u64 cpu, u64 len);                /* the same by guest ad
    other check: no page of it has newer bytes elsewhere (blk), and the barrier and the stamps of a read in place are
    recorded. 1 with the region's buffer and offset; 0 for buffer.c's chain (vk_lock held) */
 int vk_uma_read(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off);
+/* What a read in place was given, for a draw's slot that keeps it (render.c's draw_slots): the guest address of its
+   first byte, and its region with the region's generations then */
+typedef struct {
+    u64 cpu, gen, bgen;
+    u32 rid;
+} VkUmaHold;
+int vk_uma_read_at(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off, VkUmaHold* h);
+/* vk_uma_read_at of a range whose guest address the caller has, of the mappings as they are now (a front end's
+   translation at the bind, DsBindings.cpu): no walk of the GMMU */
+int vk_uma_read_cpu_at(u64 cpu, u64 len, u64 align, VkBuffer* buf, u64* off, VkUmaHold* h);
+/* whether what the read of len bytes that h names gave holds past a move of vk_uma_region_clock: its region the same,
+   and no page of the range with a blk bit (a newer copy elsewhere). h takes the region's new blk generation */
+int vk_uma_hold_check(VkUmaHold* h, u64 len);
+/* moves when a region is made or goes, or a page of one gains a blk bit: a kept read asks vk_uma_hold_check then */
+u64 vk_uma_region_clock(void);
+u64 vk_uma_barrier_no(void); /* moves at each barrier that orders reads and writes in place */
+/* the stamps of a kept read of len bytes that h names made again, as vk_uma_read makes them: the region's use by the
+   submission being recorded, the read for later writes in place, and the barrier after a write in place over its
+   pages. 0 where the region changed or no import or chunk holds it now: the read is looked up again */
+int vk_uma_restamp(VkUmaHold* h, u64 len);
+/* The clock of the events that end every read in place that a draw's slot keeps (render.c's draw_slots): a change of
+   the GPU's mappings. 0 while a region that went is still left (the fast path refuses then): no slot holds. A kept
+   read also asks vk_uma_hold_check after a move of vk_uma_region_clock, and vk_uma_restamp after a new submission, a
+   barrier or a write in place over its pages (vk_lock held) */
+u64 vk_uma_slot_clock(void);
+/* a write in place reached a page of guest memory [cpu, cpu + len) since the last barrier: a read there needs one */
+int vk_uma_written_since_barrier(u64 cpu, u64 len);
+/* draw_slots' counts since the start (render.c's SLOT_*: constant buffers kept, read in place, inline, looked up; tables
+   taken whole, the same as the last, staged; slots found wrong; vertex streams and index buffers kept, read in place,
+   looked up; read-only storage kept, read in place, looked up), for the tests */
+void vk_render_slot_counts(u64 n[40]);
+/* rows of vk_render_slot_counts the tests read */
+enum { VK_SLOT_N_TEST_WRONG = 7, VK_SLOT_N_TEST_SEAL_KEPT = 25, VK_SLOT_N_TEST_MIRROR = 38 };
+/* a slot of the tests read in place (draw_slots=2's): 2 where it held, 1 where it was read again, 0 where it is not read
+   in place (vk_lock held) */
+int vk_render_slot_probe(u64 gva, u64 len, VkBuffer* buf, u64* off);
 /* the same by guest CPU address, for a range that a load or a copy reads once (owned.c): no memo, and the fast path's
    counts left alone. ordered 0 for a read recorded ahead of the submission's work (vk_cmd_upload), where no write in
    place is pending over the range: no barrier then */
@@ -698,6 +751,7 @@ int vk_buf_get_storage(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off);
    refused them, or there is no unified memory */
 enum { VK_SREAD_IN_PLACE, VK_SREAD_PENDING, VK_SREAD_ASKED, VK_SREAD_DEAR, VK_SREAD_REFUSED, VK_SREAD_OFF, VK_SREAD_N };
 void vk_buf_storage_counts(u64 counts[2][VK_SREAD_N]);
+void vk_buf_storage_in_place(u64 len); /* one bound in place by its slot (render.c), counted the same */
 void vk_uma_check_diff(const char* what, u64 gva, u64 len);
 u64 vk_uma_check_diffs(void);
 /* the writes in place added so far, which the page model leaves out of vk_buf_adds and g_pend_any.adds (but not out
@@ -817,9 +871,11 @@ u8* vk_stage_upload(u64 size, u64 align, VkBuffer* buf, u64* off);
 /* as vk_stage_upload without the share lock held: out of this thread's part of the ring, which takes the lock only for
    a new part (draw_batches=2). page picks the part: 0 the thread's shared one, 1 to VK_UPLOAD_PAGES - 1 one of their
    own, which the copies of one constant bank take (render.c's cb_get_) */
-#define VK_UPLOAD_PAGES (1 + DS_GFX_STAGES * DS_CBUFS + 2)
+#define VK_UPLOAD_PAGES (1 + DS_GFX_STAGES * DS_CBUFS + 3)
 /* the parts of the texture words of the vertex and fragment stages (render.c's table_words) */
 #define VK_UPLOAD_WORDS (1 + DS_GFX_STAGES * DS_CBUFS)
+/* the part of the indirect records of runs of draws (render.c's draw runs) */
+#define VK_UPLOAD_RUNS (VK_UPLOAD_WORDS + 2)
 u8* vk_stage_upload_own(u64 size, u64 align, u32 page, VkBuffer* buf, u64* off);
 /* whether off in buf is in this thread's part page of this frame (vk_stage_upload_own): 1 and the part's start in
    *start. A window that starts there holds every copy of the part, as a part is a window's 64 KiB */
@@ -1004,6 +1060,8 @@ VkDescriptorSet vk_desc_alloc(VkDescriptorSetLayout layout);
    set a frame's pool can't hold goes to the frame's next pool, made for VK_POOL_ARRAY_SETS of them, or for
    VK_POOL_ARRAY_SETS_MORE when a set with the arrays is what didn't fit */
 VkDescriptorPool vk_desc_pool_new(u32 array_sets);
+/* vk_desc_pool_new's pool with flags (VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT for sets that last: record.c) */
+VkDescriptorPool vk_desc_pool_make(u32 array_sets, VkDescriptorPoolCreateFlags flags);
 #define VK_POOL_ARRAY_SETS             64
 #define VK_POOL_ARRAY_SETS_MORE        256
 #define VK_POOL_ARRAY_SETS_FOR(layout) (vk_dslayout_arrays(layout) ? VK_POOL_ARRAY_SETS_MORE : VK_POOL_ARRAY_SETS)
@@ -1124,8 +1182,35 @@ VkResult vk_rec_present_result(void);
 /* a new descriptor set of layout with those writes, for commands of the frame's command buffer only: allocated and
    written on the recording thread, a stand-in handle until then (vk_lock) */
 VkDescriptorSet vk_rec_new_set(VkDescriptorSetLayout layout, u32 n, const VkWriteDescriptorSet* w);
+/* Descriptor sets that last from frame to frame, by the hash of their writes (render.c desc_set_cached): the
+   renderer thread's alone, with the recording thread, for layouts with no texture arrays. _find gives the one an
+   earlier draw made, whose objects are all still there, else VK_NULL_HANDLE. _make makes one, else VK_NULL_HANDLE:
+   then a set of the frame's (vk_rec_new_set) */
+VkDescriptorSet vk_rec_lasting_find(VkDescriptorSetLayout layout, const u64 hash[2]);
+VkDescriptorSet vk_rec_lasting_make(VkDescriptorSetLayout layout, u32 n, const VkWriteDescriptorSet* w,
+                                    const u64 hash[2]);
+/* the counts of the sets that last since the last call: found again, made, ended by a forget, no free entry, and the
+   finds that looked at the objects (one went since the entry's last look) */
+void vk_rec_lasting_stats(u64 out[5]);
 void vk_rec_frame_reset(u32 slot); /* the slot's new sets are done with: its pools are reset in order */
 u32 vk_rec_frame_sets(u32 slot);   /* new sets made in the slot since its reset */
+/* A run of draws that render.c holds back to record as one indirect draw (docs/dev/gpu-draw-path.md step
+   5): set while one is pending. It is one for the ring, not one for each thread, as each thread that records holds
+   vk_lock: the next command of any thread (a pass's end on another, a submit) records the run first (rec_run_end), so
+   the run's draws keep their place. A thread's own run went into a command buffer that another had ended.
+   Not a thread that records into a list (a split's worker, draw_batches=2): it holds no vk_lock, and its commands go
+   into the ring only at the splice. It recorded the renderer thread's run into its list, under its own pipeline and
+   push, and the device was lost at the first split. The join ends the run before the splice */
+extern int g_draw_run;
+/* the commands recorded into the ring so far, by the threads that hold vk_lock: a draw whose count is still the one
+   after the draw before's draw command follows it with nothing between (render.c's continuation draws without runs) */
+extern u64 g_rec_seq;
+void vk_draw_run_end(void);
+static inline void rec_run_end(void) {
+    if (vk_rec_listing()) return;
+    g_rec_seq++;
+    if (g_draw_run) vk_draw_run_end();
+}
 void rec_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline pipe);
 void rec_async_pass(VkCommandBuffer cb, int may_skip); /* async_pipelines may skip the next draws (render.c) */
 void rec_CmdBindIndexBuffer(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, VkIndexType type);
@@ -1480,6 +1565,10 @@ typedef struct Surf {
        nothing it could take: it searches again only once either moved */
     u64 take_gen;
     u32 take_wgen;
+    /* and the generation of its range by the targets over it (addr_gens.h ADDR_GENS_TAKE) then, read before that search,
+       with take_rgen_ok: a later search is passed over while that sum holds, whatever the count did elsewhere */
+    u32 take_rgen;
+    u8 take_rgen_ok;
     u8 take_said; /* textures: the log said once what that search found (texture.c take_say) */
     /* textures whose image has memory only where they are mapped (vk_image_create_resident): in each layer, bricks of
        grain texels, each brick_bytes of the guest's layout in one range, level by level up to tail_first, x first,
@@ -2168,10 +2257,15 @@ void vk_own_publish_submitted(u64 cpu, u64 size, VkOwnRes* r, u64 off);
 /* mirror.c: the pages the mirror took in once their programs were done, published GPU-owned. Where nothing is being
    recorded (a draw being set up, a submission): at the end of a GPU job or a wait, and before the CPU reads them */
 void vk_mirror_publish(void);
+/* in vk_mirror_publish, which lands the results deferred inside it at its end (vk_buf_land_deferred) */
+int vk_mirror_publishing(void);
+void vk_buf_land_deferred(void);
 /* cmd.c: 1 inside a landing, a frame's recycling or a submission, where nothing may be recorded or submitted */
 int vk_rec_unsafe(void);
 /* mirror.c: guest memory [cpu, cpu + size) landed from an owner: the mirror's shadow of its pages goes */
 void vk_mirror_landed(u64 cpu, u64 size);
+/* owned.c: the device address of an owned part's first byte (own_lookup's, own_stage's) in its producer's resource */
+u64 vk_own_address(void* res, u64 res_off);
 int vk_own_init(void);
 void vk_own_log(void); /* statistics: the kept results in use, and the freed buffers in the pool */
 /* once a present, with nothing of a draw being set up: the freed buffers no result took for a while go, and when
@@ -2986,6 +3080,10 @@ int vk_mirror_pending(u64 gva, u64 len);
    only as far as the CPU touched it (vk_mirror_publish). The mirror holds the range's bytes then, guest memory not */
 int vk_mirror_holds(u64 gva, u64 len);
 int vk_mirror_holds_at(u64 cpu, u64 len); /* vk_mirror_holds of the run at guest address cpu */
+/* each page of guest [cpu, cpu + len) has a copy in the mirror that a sync recorded */
+int vk_mirror_synced(u64 cpu, u64 len);
+/* vk_mirror_scan_written over guest [cpu, cpu + len) alone: its held pages written since the last scan, to fn */
+void vk_mirror_scan_range(u64 cpu, u64 len, void (*fn)(u64 cpu, u64 n));
 int vk_mirror_owns_any(void);             /* the mirror is made and owns pages: makes nothing, as vk_mirror_on() can */
 void vk_mirror_mem_need(u64 gva, u64 len);
 /* at a submit, recorded into cb: the pages its programs wrote, copied for landing; and once submissions up to done are,
@@ -2999,6 +3097,49 @@ u64 vk_mirror_idle(u32 presents);
 /* once every few presents: the granules no binding took for long give their memory back when the device's memory is
    short. And how many did so far */
 void vk_mirror_trim(void);
+/* The GPU mirror sync (docs/dev/gpu-draw-path.md, step 1): a draw's binding of guest range [gva, gva + len) held in the
+   mirror (vk_lock held); the runtime's write of guest memory [cpu, cpu + n), any
+   thread (uma.c's write watch); the copies of the held pages written since the last sync, recorded before a submit;
+   the counts since the last report */
+void vk_mirror_track(u64 gva, u64 len);
+/* docs/dev/gpu-draw-path.md steps 2 and 3: a draw's read-only range of kind 0 (a constant bank), 1 (vertices or
+   indices) or 2 (storage) held in the mirror, and where ask, whether the mirror serves it at its guest CPU address
+   *cpu, a multiple of align; the mirror's device address (with the sync on); a range it served that a GPU result over it takes back (counted); the count of the runtime's
+   writes over held pages, a stamp for the memos of bindings; with draw_state_check=1, a range it serves compared on
+   the GPU with the bytes its lookup bound (b at o), at its place in the stream */
+int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu);
+/* vk_mirror_read of a constant bank (align 4, kind 0, asked), with vk_uma_pending's refusal, through the memo of
+   served banks */
+int vk_mirror_bank(u64 gva, u64 len, u64* cpu);
+u64 vk_mirror_banks_served(void); /* tests: the constant banks the mirror served so far, by whichever path asked */
+/* whether the mirror serves len bytes at gva for a read of kind (0 a constant bank, 1 vertices or indices, 2 storage)
+   at its CPU address *cpu, a multiple of 4, with no write in place pending over it: the memo's answer where it holds
+   */
+int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu);
+u64 vk_mirror_address(void);
+/* gmmu_table.c (docs/dev/gpu-draw-path.md step 7f, A1 and A2): the GPU's copy of the GPU MMU's table, made again over
+   a change of a mapping (under vk_lock); with draw_state_check=1, a bank's record of the CPU's answer (the mirror's
+   address it served, or its copy's), each submission's resolve and compare of them, and its line in the log */
+void vk_gmmu_table_changed(u64 gva, u64 size);
+void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block);
+/* 1 where the GPU resolve runs: the mirror sync is on (it sends the records at each submission) and the table is made.
+   A draw leaves a bank's word in its block for the GPU only then, or the program reads the bank at address 0 */
+int vk_gmmu_resolve_on(void);
+int vk_mirror_sync_on(void); /* mirror.c: the mirror sync is on, made at the first ask */
+/* the GPU resolve: the dispatch that writes the banks' addresses into the draws' blocks, in the upload command buffer up */
+void vk_gmmu_resolve_blocks(VkCommandBuffer up);
+void vk_gmmu_log_write(u64 cpu, u64 n); /* a write of guest memory into the write log, with its bytes now */
+/* mirror.c: fn for each run of held pages that the game's CPU wrote since the sync, or since the last scan of this
+   submission */
+void vk_mirror_scan_written(void (*fn)(u64 cpu, u64 n));
+void vk_gmmu_resolve_submit(void);
+void vk_gmmu_log(double presents);
+void vk_mirror_read_pending(int kind);
+u64 vk_mirror_sync_wrote(void);
+void vk_mirror_compare(u64 cpu, u64 len, VkBuffer b, u64 o, int kind);
+void vk_mirror_runtime_wrote(u64 cpu, u64 n);
+void vk_mirror_submit_sync(void);
+void vk_mirror_sync_log(void);
 u64 vk_mirror_released(void);
 /* the bytes of a result at res a writer logged (n sorted runs that don't meet, from addr), into guest memory: as
    vk_write_changed lands what it finds changed. The runs whose guest pages the CPU wrote since the write tracking
@@ -3120,14 +3261,7 @@ u64 vk_buf_pending_inspected(void);
    present under vk_lock, where RenderDoc writes each, the game stopped, a thread of its own saying how long). capture:
    whether a capture can be taken (RenderDoc is in the process), and with ask, the frame after the next present
    captured, said in the log and over the game; the renderer's capture. Any thread */
-/* RenderDoc's library, by the name its own program puts in a game it starts: the one load looks for and opens */
-#if defined(_WIN32)
-#define SNX_VK_RENDERDOC_LIBRARY "renderdoc.dll"
-#elif defined(__ANDROID__)
-#define SNX_VK_RENDERDOC_LIBRARY "libVkLayer_GLES_RenderDoc.so"
-#else
-#define SNX_VK_RENDERDOC_LIBRARY "librenderdoc.so"
-#endif
+#include "common/gpu/vk/renderdoc.h" /* SNX_VK_RENDERDOC_LIBRARY, and what the three below give the Switch's */
 void vk_renderdoc_load(void);
 int vk_renderdoc_capture(int ask);
 void vk_renderdoc_present(u64 present);
@@ -3174,6 +3308,7 @@ u32 vk_release_value_at_least(u32 id);
 /* the event slots the syncpoint increments this thread performed under vk_lock reached, signaled (nvdrv.c's
    syncpt_events): the outermost vk_unlock's, after the lock goes */
 void vk_release_events(void);
+int vk_release_events_due(void); /* this thread has events for vk_release_events to signal */
 /* renderer.h render_predicate and render_predicate_drop. A predicate is its slot + 1 (query.c), with VK_PRED_EQUAL for
    a draw when the count is zero */
 #define VK_PRED_EQUAL 0x80000000u
@@ -3461,6 +3596,8 @@ int vk_shader_code_quiet(const VkSh* s, u64 gva, u64 gva_a, u32 wseen, u64 gw);
 /* counts the translations put in the shader table: after a new one, vk_shader_get can give another translation of
    a program than it gave before */
 u32 vk_shader_fold_gen(void);
+/* draw_slots=3's fold seals (render.c): a sum of what binds the banks whose words a translation read */
+u64 vk_shader_cb_bind_sum(const DsState* ds, const VkSh* s);
 /* whether no other translation of s's program folds more constant buffer words than s (cb_fold.h) */
 int vk_shader_fold_top(const VkSh* s);
 /* whether s is the translation of its program that vk_shader_get takes for ds: it holds, and no translation that
@@ -3526,6 +3663,10 @@ typedef struct {
        alpha test's function, as its difference from always (SH_SPEC_ALPHA_ALWAYS ^ the function). Then a bit each for
        the lower-left window origin and the point sprite's flipped T */
     u32 fs_spec;
+    /* what the pipeline gives the vertex module's fetch constants (shader.h's SH_SPEC_FETCH): the format of each
+       attribute a vertex program that fetches reads, 16 bits an attribute and two attributes a word
+       (vk_pipe_vs_fetch); all zero for a program that fetches none */
+    u32 vs_fetch[16];
 } PipeKey;
 /* a write mask of PipeKey.blend that marks the key's blending as dynamic state (vk_pipe_blend_key): every target's
    blend and write mask are set by the draw, which no static mask (4 bits) can be taken for */
@@ -3536,6 +3677,7 @@ void rec_CmdSetColorBlendState(VkCommandBuffer cb, u32 n, const VkPipelineColorB
 #define PIPE_SPEC_ALPHA       7u
 #define PIPE_SPEC_LOWER_LEFT  8u
 #define PIPE_SPEC_SPRITE_FLIP 16u
+#define PIPE_SPEC_DRAW_VARYING 32u /* the vertex program right before the fragment program gives its block (draw_index) */
 /* the overestimation of conservative rasterization of a PipeKey.conservative, within the device's most (pipeline.c) */
 float vk_conservative_extra(u32 conservative);
 #define PIPE_MESH_WHOLE(stage) (2u << ((stage) == ST_TS)) /* PipeKey.mesh's bit of a whole stage's workgroup */
@@ -3876,7 +4018,7 @@ extern u64 g_vk_async_early;
    past the submission they were made in. A texture slot: its handle kept, resolved again, or past the limits of its
    pools; its view and its sampler kept; and the lookups that went through the memo, kept or not */
 enum { VK_CB_INLINE_KEPT, VK_CB_INLINE_STAGED, VK_CB_KEPT, VK_CB_KEPT_CHECKED, VK_CB_COPIED, VK_CB_CACHE, VK_CB_PENDING,
-       VK_CB_PAST_SUBMIT, VK_CB_N };
+       VK_CB_PAST_SUBMIT, VK_CB_IN_PLACE, VK_CB_N };
 enum { VK_TEX_KEPT, VK_TEX_RESOLVED, VK_TEX_PAST, VK_TEX_VIEW_KEPT, VK_TEX_SAMPLER_KEPT, VK_TEX_MEMO, VK_TEX_N };
 /* A draw's fragment key (render.c's fs_key): the draw before's, or made again for the first of these that held it
    back, in the order fs_key asks them; then the keys made again that weren't kept for the next draw, and why */
@@ -3924,14 +4066,40 @@ enum {
 enum { VK_POOL_TIC_WRITTEN, VK_POOL_TSC_WRITTEN, VK_POOL_TIC_CHANGED, VK_POOL_TSC_CHANGED, VK_POOL_N };
 /* The texture memo's checks after a write tracking epoch (tex_memo_unwritten) and after a result added anywhere
    (tex_memo_unpended): kept by the generations of the addresses the memo read (addr_gens.h), with no other check, or
-   checked as before (the generations moved, were not taken yet, or tell nothing) */
-enum { VK_GENS_HEADERS_KEPT, VK_GENS_HEADERS_CHECKED, VK_GENS_RESULTS_KEPT, VK_GENS_RESULTS_CHECKED, VK_GENS_N };
+   checked as before (the generations moved, were not taken yet, or tell nothing). A kept texture's lookup with
+   tex_events: kept by its events with no check, checked (a new present or epoch, or an event moved), or with
+   draw_state_check=1 kept and checked as well, and of those the ones the check changed */
+enum {
+    VK_GENS_HEADERS_KEPT,
+    VK_GENS_HEADERS_CHECKED,
+    VK_GENS_RESULTS_KEPT,
+    VK_GENS_RESULTS_CHECKED,
+    VK_GENS_EVENTS_KEPT,
+    VK_GENS_EVENTS_CHECKED,
+    VK_GENS_EVENTS_CROSSED,
+    VK_GENS_EVENTS_WRONG,
+    VK_GENS_N
+};
 /* An indexed draw's highest index (render.c's draw_last_vertex): kept from an earlier draw of the range, found by
    scanning its indices again, or not known */
 enum { VK_TOP_KEPT, VK_TOP_SCANNED, VK_TOP_UNKNOWN, VK_TOP_N };
 /* A windowed constant buffer bank's binding (render.c's cb_window_place): in a window, or bound alone; and the searches
    of the rings' chunks for the buffer a window would be in */
 enum { VK_CBW_PLACED, VK_CBW_ALONE, VK_CBW_SEARCHED, VK_CBW_N };
+/* draw_timing: why a stage set's textures part was made in full (render.c's stage_set_): the first input of its key
+   that is not the stage's last key's (VK_PART_INS of them, tex_part_inputs), or the program, stage or targets, a
+   handle, no part before it, a part before it that was none to keep, or the same key with a texture that takes a check
+   of its own */
+enum {
+    VK_PART_INS = 17,
+    VK_PART_FIXED = VK_PART_INS,
+    VK_PART_HANDLE,
+    VK_PART_FIRST,
+    VK_PART_UNKEPT,
+    VK_PART_CHECK,
+    VK_PART_N
+};
+enum { VK_PART_SLOT_N = 8 }; /* and what of a slot made a part none to keep */
 typedef struct {
     u64 lookups; /* draws that looked for a kept state */
     u64 last;    /* of them, those that took the last draw's */
@@ -3943,10 +4111,13 @@ typedef struct {
     u64 differs; /* the differences draw_state_check=1 found */
     u64 epochs;  /* write tracking epochs with draws */
     u64 sets_last; /* descriptor sets a stage took again from its last one, with no hash or lookup */
+    u64 cont[2];   /* draws that found a continuation kept (render.c's cont_draw): those that took the short setup, and
+                      those that a check of it gave to the full setup */
     u64 cb[VK_CB_N], tex[VK_TEX_N], fs[VK_FS_N];
     u64 slot[VK_SLOT_N], pool[VK_POOL_N], gens[VK_GENS_N];
     u64 top[VK_TOP_N], top_indices; /* the index ranges' lookups, and the indices of those scanned again */
     u64 cb_window[VK_CBW_N];
+    u64 part_made[VK_PART_N], part_slot[VK_PART_SLOT_N]; /* draw_timing: textures parts made in full, and why */
     u64 inl[4][2]; /* the inline blocks' lookups (render.c's cb_get, root_get), each kept or staged again: bank 0 copies
                       that reach its base vertex and base instance words (SH_CB0_BASE_VERTEX), bank 0 copies that end
                       before them, bank 2, the root tables */

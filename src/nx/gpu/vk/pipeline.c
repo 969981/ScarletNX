@@ -29,12 +29,14 @@
 #ifndef SNX_SHADER_FLAGS
 #error "SNX_SHADER_FLAGS, the translator's compile flags for the shader files' key, comes from cmake/shader_flags.cmake"
 #endif
+#include "common/gpu/vk/gpl.h"
 #include "nx/gpu/vk/pipeline_parts.h"
 #include "nx/gpu/vk/shading_rate.h"
 #include "nx/gpu/vk/pipeline_stats.h"
 #include "nx/gpu/vk/shader_objects.h"
 #include "nx/gpu/vk/cb_fold.h"
 #include "nx/gpu/vk/cb_windows.h"
+#include "nx/gpu/vk/draw_gates.h"
 #include "nx/gpu/vk/cb_dynamic.h"
 #include "nx/gpu/vk/internal_spv.h"
 #include "nx/gpu/vk/tess_passthrough.h"
@@ -671,9 +673,9 @@ static void cbufs_fit_limits(void) {
 /* the push constant bytes of a draw's layouts: the window offsets (cb_windows) and the texture words' offsets
    (tex_table) past the 128 bytes that every layout has */
 u32 vk_push_bytes(void) {
-    return g_spirv_translate.tex_table    ? SH_PUSH_BYTES_TABLE
-           : g_spirv_translate.cb_windows ? SH_PUSH_BYTES_WINDOWS
-                                          : 128;
+    return g_spirv_translate.tex_table || g_spirv_translate.cb_address ? SH_PUSH_BYTES_TABLE
+           : g_spirv_translate.cb_windows                              ? SH_PUSH_BYTES_WINDOWS
+                                                                       : 128;
 }
 /* the bindings of a stage's textures, which split sets (ShCaps.split_sets) put in a set of their own (shader_vk_tex_set) */
 int vk_binding_is_texture(u32 i) {
@@ -836,34 +838,83 @@ void vk_pipeline_init(void) {
             snx_vk_cb_windows_say(line, sizeof line, &wd, SH_PUSH_BYTES_WINDOWS, g_settings.constant_buffer_windows);
         LOG("%s\n", line);
     }
+    /* Maxwell graphics programs' constant buffers by device address (ShCaps.cb_bda): in the push block's windows' place,
+       with descriptor sets (buffers and heaps have their own ways: cb_sizes, vk_cb_addr_mask) */
+    g_spirv_translate.cb_bda = g_vk.cb_bda && g_spirv_translate.cb_windows && !g_vk.has_descriptor_buffers &&
+                               !g_vk.has_descriptor_heap_support;
+    if (g_settings.constant_buffers_by_device_address || g_settings.draw_slots)
+        LOG("vulkan: constant buffers by device address: %s\n",
+            g_spirv_translate.cb_bda ? "on"
+            : !g_vk.cb_bda           ? "off, the device has no bufferDeviceAddress or 64-bit integers, or the programs are SM86"
+            : !g_spirv_translate.cb_windows ? "off, the push block has no room for the tables (no windows)"
+                                            : "off, descriptor buffers or heaps hold the sets");
     /* SM86 banks shorter than their reads in windows too, with their sizes in the per-draw block: where descriptor
        buffers or heaps hold the sets, which have no dynamic uniform buffers for them */
     g_spirv_translate.cb_sizes = g_shader_sm86 && g_spirv_translate.cb_windows &&
                                  (g_vk.has_descriptor_buffers || g_vk.has_descriptor_heap_support);
     if (g_spirv_translate.cb_sizes)
         LOG("vulkan: SM86 constant banks shorter than their reads in windows, with their sizes in the draw's block\n");
+    /* the two parts of a Maxwell draw that move its setup into its programs at a cost in GPU time, each where this
+       device does not pay it (draw_gates.h). An SM86 draw has its block and its fetch either way */
+    int gates = SNX_VK_GATE_FETCH | SNX_VK_GATE_BLOCK;
+    if (!g_shader_sm86) {
+        /* no probe times the two forms yet, so whether draws join runs decides alone. A compute dispatch of loads by
+           an address read at each invocation's own place took 1.00 times bound loads' time on an RX 6700 XT, which
+           the fetch costs 3.1 ms a present: what costs is what a driver makes of the translated vertex and fragment
+           programs, which a probe must draw */
+        SnxVkDrawGatesDevice gd = {.in_place = vk_uma() && !vk_uma_storage_copied()};
+        char lines[1600];
+        gates = snx_vk_draw_gates_say(lines, sizeof lines, &gd);
+        LOG("%s\n", lines);
+    }
+    /* and read by device address from bases in the block (docs/dev/gpu-draw-path.md, step 3) */
+    /* A Maxwell program finds its block at the push's byte SH_PUSH_BLOCK_AT, which its push block has free, where
+       the push is plain: descriptor heaps take push words of their own */
+    const int cb_address_push = g_shader_sm86 || (!g_vk.has_descriptor_heap_support &&
+                                                  g_vk.props.limits.maxPushConstantsSize >= SH_PUSH_BYTES_TABLE);
+    g_spirv_translate.cb_address =
+        cb_address_push && g_spirv_translate.cb_windows && g_vk.has_gbuf_address && (gates & SNX_VK_GATE_BLOCK);
+    /* with the block, its bases are the banks' addresses, and a stage's table (cb_bda) would stage them again for
+       each draw: the tables are for the draws that take no block */
+    if (g_spirv_translate.cb_address && g_spirv_translate.cb_bda && !g_shader_sm86) {
+        g_spirv_translate.cb_bda = 0;
+        LOG("vulkan: constant buffers by device address: off again, the draw's block holds the banks' addresses\n");
+    }
+    LOG("vulkan: constant banks %s\n", g_spirv_translate.cb_address ? "read by device address from the draw's block"
+                                       : !(gates & SNX_VK_GATE_BLOCK)
+                                           ? "not read from a block (the draw path's line above)"
+                                           : "in windows, as the reads by address need constant buffer windows, "
+                                             "bufferDeviceAddress and shaderInt64, and for Maxwell programs a plain "
+                                             "push of 240 bytes");
+    /* runs of draws as one indirect draw (render.c's draw runs): each vertex program's block by DrawIndex */
+    g_spirv_translate.draw_index =
+        g_spirv_translate.cb_address && g_vk.has_shader_draw_parameters && g_vk.feat.multiDrawIndirect;
+    LOG("vulkan: draw runs %s\n", g_spirv_translate.draw_index
+                                      ? "on: draws in a row become one indirect draw, each block found by DrawIndex"
+                                      : "off, as they need the constant banks by address, shaderDrawParameters and "
+                                        "multiDrawIndirect");
     /* SM86 programs' plain textures through the texture table (table.c), a set after the stages' sets: where the
        constant buffers are in windows (the words take one), and the device pushes the words' offsets and binds one
        more set. With descriptor buffers the table has a buffer of its own, which lasts from frame to frame: without
        it, each frame wrote its stages' tables of textures again (785k of 805k texture tables a 600 presents in one
        game's world were the same as an earlier frame's) */
     g_spirv_translate.tex_table = 0;
-    if (g_shader_sm86) {
+    /* and Maxwell programs' (the translator keeps descriptors for a program it can't give it) */
+    {
         const u32 table_set = g_spirv_translate.split_sets ? 10 : g_vk_stage_sets;
         char why[160] = "";
-        const char* no = !g_spirv_translate.cb_windows ? "constant buffers are not bound as windows"
-                         : g_vk.has_descriptor_heap_support &&
-                                 (!vk_descriptor_heaps_table() || !g_vk.has_descriptor_buffers)
-                             ? "descriptor heaps hold the sets, and they have no run for it or no descriptor buffers"
-                         : g_vk.props.limits.maxPushConstantsSize < SH_PUSH_BYTES_TABLE
-                             ? "the device pushes fewer than 240 bytes"
-                         : g_vk.props.limits.maxBoundDescriptorSets <= table_set ? "the device binds fewer sets"
-                                                                                 : NULL;
+        const char* no =
+            !g_spirv_translate.cb_windows ? "constant buffers are not bound as windows"
+            : g_vk.has_descriptor_heap_support && (!vk_descriptor_heaps_table() || !g_vk.has_descriptor_buffers)
+                ? "descriptor heaps hold the sets, and they have no run for it or no descriptor buffers"
+            : g_vk.props.limits.maxPushConstantsSize < SH_PUSH_BYTES_TABLE ? "the device pushes fewer than 240 bytes"
+            : g_vk.props.limits.maxBoundDescriptorSets <= table_set        ? "the device binds fewer sets"
+                                                                           : NULL;
         if (!no && vk_table_init(why, sizeof why)) {
             g_spirv_translate.tex_table = 1;
             g_spirv_translate.table_set = table_set;
         }
-        LOG("vulkan: SM86 textures %s%s\n",
+        LOG("vulkan: %s textures %s%s\n", g_shader_sm86 ? "SM86" : "Maxwell",
             g_spirv_translate.tex_table ? "through the texture table, one word a texture"
                                         : "in descriptor sets of their own: no texture table, as ",
             g_spirv_translate.tex_table ? ""
@@ -885,14 +936,19 @@ void vk_pipeline_init(void) {
         LOG("vulkan: SM86 global memory %s%s\n", no ? "through storage buffer descriptors, as " : "by device address",
             no ? no : "");
     }
-    /* SM86 programs' plain textures through the pool map (pool_map_gpu.c), by device address, with the barriers at the
-       writer that unified image layouts let a draw rely on */
+    /* plain textures through the pool map (pool_map_gpu.c), by device address, with the barriers at the writer that
+       unified image layouts let a draw rely on. An SM86 program reads the map as its global memory, a Maxwell program
+       as its constant banks, from the per-draw block (cb_address) */
     g_spirv_translate.pool_map = 0;
-    if (g_shader_sm86 && g_settings.pool_map) {
+    if (g_settings.pool_map) {
         u32 header;
-        const char* no = !g_spirv_translate.gbuf_address ? "global memory is not read by device address"
-                         : !g_vk.has_unified_layouts     ? "the device has no unified image layouts"
-                                                         : NULL;
+        const int mx = !g_shader_sm86;
+        const char* no = !mx && !g_spirv_translate.gbuf_address ? "global memory is not read by device address"
+                         : mx && !g_spirv_translate.tex_table   ? "no texture table"
+                         : mx && !g_spirv_translate.cb_address  ? "constant banks are not read by device address"
+                         : mx && g_vk.mem_model == VK_MEM_UMA   ? "the device shares the system's memory"
+                         : !g_vk.has_unified_layouts            ? "the device has no unified image layouts"
+                                                                : NULL;
         if (!no) {
             g_spirv_translate.pool_map = 1; /* before the empty map is made: the view hook keeps its records */
             vk_table_reserve_null();
@@ -901,7 +957,7 @@ void vk_pipeline_init(void) {
                 no = "no memory for the map";
             }
         }
-        LOG("vulkan: SM86 plain textures %s%s\n", no ? "through the draws' texture words, not the pool map, as " :
+        LOG("vulkan: %s plain textures %s%s\n", mx ? "Maxwell" : "SM86", no ? "through the draws' texture words, not the pool map, as " :
             "through the pool map, with the barriers at the writer", no ? no : "");
     }
     /* SM86 vertex programs fetch their own attributes by device address, from the words of their records: with global
@@ -914,6 +970,20 @@ void vk_pipeline_init(void) {
                                                               : NULL;
         g_spirv_translate.vertex_fetch = !no;
         LOG("vulkan: SM86 vertex attributes %s%s\n", no ? "through vertex input, as " : "fetched by the vertex program",
+            no ? no : "");
+    }
+    /* and Maxwell vertex programs': their record has only the scratch words and the attributes'
+       words, before their texture words. A program the translator can't give it keeps vertex input */
+    if (!g_shader_sm86) {
+        const char* no = !(gates & SNX_VK_GATE_FETCH)   ? "the draw path takes vertex input (its line above)"
+                         : !g_spirv_translate.tex_table ? "no texture table"
+                         : !g_vk.has_gbuf_address       ? "the device has no buffer device address or 64-bit integers"
+                         : g_vk.mem_model == VK_MEM_UMA ? "the device shares the system's memory"
+                         : !g_spirv_translate.draw_parameters ? "the device has no draw parameters"
+                         : !vk_table_scratch_init()           ? "no scratch memory"
+                                                              : NULL;
+        g_spirv_translate.vertex_fetch = !no;
+        LOG("vulkan: Maxwell vertex attributes %s%s\n", no ? "through vertex input, as " : "fetched by the vertex program",
             no ? no : "");
     }
     for (int s = 0; s < 5; s++) {
@@ -1678,6 +1748,23 @@ int vk_shader_cb_hold(const DsState* ds, const VkSh* s) {
     return vk_cb_folds_hold(&s->cbr, sh_cb_read, sh_cb_bytes);
 }
 
+/* draw_slots=3 (render.c's fold seals): a sum of what binds each bank whose words s's translation read (its guest
+   address and size, or its inline block and the block's generation). Another binding is another sum */
+u64 vk_shader_cb_bind_sum(const DsState* ds, const VkSh* s) {
+    const int st = sh_bind_stage(s->stage);
+    u64 h = VK_FIB_MULT;
+    u32 seen = 0;
+    for (u32 k = 0; k < s->cbr.n; k++) {
+        const u32 i = s->cbr.r[k].idx;
+        if (i >= 18 || (seen >> i & 1)) continue;
+        seen |= 1u << i;
+        const DsCbBlock in = ds_cb_inline(ds, st, i);
+        const u64 w[3] = {i, in.bytes ? (u64)(uintptr_t)in.bytes : ds->bind.cb_addr[st][i],
+                          in.bytes ? ds_cb_inline_gen(ds, st, i) : ds->bind.cb_size[st][i]};
+        for (u32 j = 0; j < 3; j++) h = (h ^ w[j]) * VK_FIB_MULT;
+    }
+    return h;
+}
 VkShaderModule vk_module_spv(const u32* spv, size_t nw) {
     VkShaderModuleCreateInfo mi = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = spv};
@@ -1743,6 +1830,10 @@ typedef struct {
     u32 spec_values[SH_SPEC_COUNT];
     VkSpecializationMapEntry spec_entries[SH_SPEC_COUNT];
     VkSpecializationInfo spec;
+    /* the vertex module's fetch constants (k->vs_fetch), by attribute */
+    u32 fetch_values[32];
+    VkSpecializationMapEntry fetch_entries[32];
+    VkSpecializationInfo fetch;
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo warp; /* a mesh pipeline's mesh and task stages' */
     /* with descriptor heaps (k->heaps), each stage's mapping of its set's bindings */
     VkShaderDescriptorSetAndBindingMappingInfoEXT mappings[5];
@@ -1866,6 +1957,12 @@ static void pipe_info(const PipeKey* k, VkShaderModule fs, PipeInfo* o) {
                 o->mappings[o->nst].mappingCount += vk_descriptor_heaps_table_mapping(
                     o->binding_maps[o->nst] + o->mappings[o->nst].mappingCount, g_spirv_translate.table_set);
             o->st[o->nst].pNext = &o->mappings[o->nst];
+        }
+        if (s == 0 && !k->mesh && vk_pipe_vs_fetch_values(k->vs_fetch, o->fetch_values)) {
+            for (u32 a = 0; a < 32; a++)
+                o->fetch_entries[a] = (VkSpecializationMapEntry){SH_SPEC_FETCH + a, a * (u32)sizeof(u32), sizeof(u32)};
+            o->fetch = (VkSpecializationInfo){32, o->fetch_entries, sizeof o->fetch_values, o->fetch_values};
+            o->st[o->nst].pSpecializationInfo = &o->fetch;
         }
         if (s == 4 && k->fs_spec) {
             /* a constant the module does not declare changes nothing in it, so each is given whatever the module */
@@ -2009,11 +2106,12 @@ static void pipe_info(const PipeKey* k, VkShaderModule fs, PipeInfo* o) {
     /* the states every draw pipeline takes as dynamic, and those of the device and the key (pipeline_parts.c): the
        feedback loop's without its pipeline flag (k->feedback), a binding's stride where vkCmdBindVertexBuffers2 sets
        it (a draw without vertex buffers never calls it, so a pipeline without bindings leaves it out), the vertex
-       layout with dynamic vertex input, and with pipeline libraries the pre-rasterization state of g_vk.dyn_pr */
+       layout with dynamic vertex input (also for a program that fetches its own attributes: the draw sets its empty
+       layout), and with pipeline libraries the pre-rasterization state of g_vk.dyn_pr */
     o->dyn = (PipeDynIn){.dyn_pr = g_vk.dyn_pr,
                          .feedback_dynamic = g_vk.has_feedback_dynamic,
                          .stride = l->nbind && g_vk.has_dynamic_stride,
-                         .vertex_input = g_vk.vertex_input_dynamic && !k->fetch,
+                         .vertex_input = g_vk.vertex_input_dynamic,
                          .tess = k->tes != VK_NULL_HANDLE,
                          .mesh = k->mesh != 0,
                          .clamp_range = g_vk.has_depth_clamp_range,
@@ -2257,29 +2355,21 @@ static VkPipeline lib_create(const PipeLib* l, int* hit) {
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
                                            .dynamicStateCount = vk_pipe_dynamic(l->part, &o.dyn, dyn),
                                            .pDynamicStates = dyn};
-    VkGraphicsPipelineLibraryCreateInfoEXT gl = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
-                                                 .flags = l->part == VK_PART_VI ? VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT
-                                                          : l->part == VK_PART_PR ? VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT
-                                                          : l->part == VK_PART_FS ? VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT
-                                                                                  : VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT};
+    VkGraphicsPipelineLibraryCreateInfoEXT gl;
     /* the feedback loop's flag, without its dynamic state, on the parts that read and write the attachment */
     VkPipelineCreateFlags feedback = o.flags & VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
-    VkGraphicsPipelineCreateInfo gi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-                                       .pNext = &gl,
-                                       .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
-                                                VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT |
-                                                (o.flags & VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) |
-                                                vk_vrs_pipeline_flags() | vk_pipeline_stats_flags(),
-                                       .pDynamicState = &dy};
+    VkPipelineCreateFlags flags =
+        (o.flags & VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) | vk_vrs_pipeline_flags() | vk_pipeline_stats_flags();
+    VkGraphicsPipelineCreateInfo gi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pDynamicState = &dy};
     VkPipelineCache cache = VK_NULL_HANDLE; /* the interfaces cost microseconds: nothing worth a cache entry */
     switch (l->part) {
     case VK_PART_VI:
-        gl.pNext = pipe_tail(&o, 1);
+        gi.pNext = pipe_tail(&o, 1);
         gi.pVertexInputState = &o.vi;
         gi.pInputAssemblyState = &o.ia;
         break;
     case VK_PART_PR:
-        gl.pNext = pipe_tail(&o, 1);
+        gi.pNext = pipe_tail(&o, 1);
         gi.stageCount = o.npr;
         gi.pStages = o.st;
         gi.pTessellationState = l->src.tes ? &o.ts : NULL;
@@ -2289,8 +2379,8 @@ static VkPipeline lib_create(const PipeLib* l, int* hit) {
         cache = g_pipeline.pcache;
         break;
     case VK_PART_FS:
-        gl.pNext = pipe_tail(&o, 0);
-        gi.flags |= feedback;
+        gi.pNext = pipe_tail(&o, 0);
+        flags |= feedback;
         gi.stageCount = o.nst - o.npr;
         gi.pStages = o.st + o.npr;
         gi.pDepthStencilState = &o.ds;
@@ -2300,16 +2390,22 @@ static VkPipeline lib_create(const PipeLib* l, int* hit) {
         cache = g_pipeline.pcache;
         break;
     default:
-        gl.pNext = &o.ri;
+        gi.pNext = &o.ri;
         if (o.ri.pNext)
             o.attachment_samples.pNext = pipe_tail(&o, 0);
         else
             o.ri.pNext = pipe_tail(&o, 0);
-        gi.flags |= feedback;
+        flags |= feedback;
         gi.pColorBlendState = &o.cb;
         gi.pMultisampleState = &o.ms;
         break;
     }
+    snx_vk_gpl_part_info(&gi, &gl,
+                         l->part == VK_PART_VI   ? VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT
+                         : l->part == VK_PART_PR ? VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT
+                         : l->part == VK_PART_FS ? VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT
+                                                 : VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT,
+                         flags);
     /* descriptor heaps: every part has the heaps' flag (the link's parts agree), the stage parts their stages' mappings
        (pipe_info) */
     VkPipelineCreateFlags2CreateInfo flags2;
@@ -2391,19 +2487,14 @@ static VkPipeline gpl_link(const Pipe* e, int mode, int* hit) {
                                                         .depthStencilAttachmentSamples =
                                                             e->k.depth || e->k.stencil ? (VkSampleCountFlagBits)raster_samples
                                                                                        : 0};
-    VkPipelineLibraryCreateInfoKHR li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
-                                         .pNext = e->k.coverage.raster_samples ? (void*)&attachment_samples : (void*)&fi,
-                                         .libraryCount = 4,
-                                         .pLibraries = libs};
-    VkGraphicsPipelineCreateInfo gi = {
-        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .pNext = &li,
-        .flags = (g_vk.has_descriptor_buffers ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0) |
-                 (e->k.feedback ? VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0) |
-                 (lto ? VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT : 0) |
-                 (mode == GPL_CACHED ? VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT : 0) |
-                 vk_vrs_pipeline_flags() | vk_pipeline_stats_flags(),
-        .layout = e->layout};
+    VkPipelineLibraryCreateInfoKHR li;
+    VkGraphicsPipelineCreateInfo gi;
+    snx_vk_gpl_link_info(&gi, &li, libs, 4, lto,
+                         (g_vk.has_descriptor_buffers ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0) |
+                             (e->k.feedback ? VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0) |
+                             (mode == GPL_CACHED ? VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT : 0) |
+                             vk_vrs_pipeline_flags() | vk_pipeline_stats_flags(),
+                         e->layout, e->k.coverage.raster_samples ? (void*)&attachment_samples : (void*)&fi);
     /* descriptor heaps: the heaps' flag as the parts have it; the mappings are the stage parts' */
     VkPipelineCreateFlags2CreateInfo flags2;
     if (e->k.heaps) pipe_heaps(&gi, &flags2);
@@ -3620,7 +3711,7 @@ fail:
    draw that needs its pipeline makes it from its own key */
 static int pf_key_holds(const PipeKey* k) {
     const VkShaderModule mods[5] = {k->vs, k->tcs, k->tes, k->gs, k->fs};
-    u32 arrays = 0, attrs = 0, in = 0, fetch = 0;
+    u32 arrays = 0, attrs = 0, in = 0, fetch = 0, declares = 0;
     for (int i = 0; i < 5; i++) {
         const VkSh* sh = NULL;
         if (!mods[i]) continue;
@@ -3628,9 +3719,12 @@ static int pf_key_holds(const PipeKey* k) {
             if (q->mod == mods[i]) sh = q;
         if (!sh) return 0;
         if (sh->indexed) arrays |= 1u << shader_vk_set(sh->stage);
-        if (i == 0) in = sh->si.in_mask, fetch = sh->si.vertex_fetch;
+        if (i == 0) in = sh->si.in_mask, fetch = sh->si.vertex_fetch, declares = sh->si.spec & SH_SPEC_FETCH_DECLARED;
     }
     for (u32 i = 0; i < k->vi.nattr; i++) attrs |= 1u << k->vi.attr[i].loc;
+    /* a draw names the formats of a program that declares their constants, and of no other (render.c's draw_key) */
+    u32 named[32];
+    if (!vk_pipe_vs_fetch_values(k->vs_fetch, named) != !declares) return 0;
     /* with dynamic vertex input a key holds no layout, which the draws give, and a program that fetches its own
        attributes has none */
     return arrays == k->arrays && fetch == k->fetch &&
@@ -3706,8 +3800,9 @@ static void pf_load_pipe(void* ctx, const u64 m[5], const void* key, u32 keylen)
    are dropped rather than made into pipelines and shaders of the wrong state. 7: a PipeKey holds the fragment
    module's specialization constants (fs_spec), which a record of 6 has nowhere: it would be made as a pipeline of the
    default constants, whatever alpha function and origin its program was drawn with. 8: raised with every other kept
-   cache's version, so that no record an earlier build wrote is read again */
-#define PF_GUEST_VERSION 8
+   cache's version, so that no record an earlier build wrote is read again. 9: a PipeKey holds the formats of the
+   attributes its vertex program fetches (vs_fetch) */
+#define PF_GUEST_VERSION 9
 /* The file's key: whatever changes the SPIR-V translation makes or what a PipeKey means. First its guest part, which
    the PF_SOURCE and PF_PIPE records depend on (pf_open): the device; the features and limits the translator,
    vk_shader_get and pipe_create consult; the sizes of what those records hold whole. Then the rest, which only the
@@ -3738,7 +3833,9 @@ static void pf_key(char* out, size_t n, size_t* guest) {
                   (u32)g_vk.has_fragment_interlock,
                   arrays,
                   (u32)g_spirv_translate.split_sets,
-                  (u32)g_spirv_translate.cb_windows | (u32)g_spirv_translate.cb_sizes << 1,
+                  (u32)g_spirv_translate.cb_windows | (u32)g_spirv_translate.cb_sizes << 1 |
+                      (u32)g_spirv_translate.cb_address << 2 | (u32)g_spirv_translate.draw_index << 3 |
+                      (u32)g_spirv_translate.cb_bda << 4,
                   (u32)g_spirv_translate.tex_table | (u32)g_spirv_translate.pool_map << 1,
                   (u32)g_spirv_translate.gbuf_address,
                   (u32)g_spirv_translate.vertex_fetch,
@@ -4090,7 +4187,9 @@ static int ship_make(const u8* code, u64 h, int stage, u32 len, u64 qh, u32 len_
                         &(VkCbFold){.mode = VK_CB_FOLD_VALUES, .bytes = ship_bytes}, 1, &nw);
     int translated = spv != NULL;
     if (spv) at = pf_shader_into(&g_pipeline.pf.ship, &s, 0, spv, nw, NULL, 0, NULL);
-    if (translated && nw >= SHIP_WARM_WORDS) ship_warm(stage, s.indexed, spv, nw);
+    /* a vertex program that fetches is compiled for the formats its draw names, which no part made here has */
+    if (translated && nw >= SHIP_WARM_WORDS && !(s.si.spec & SH_SPEC_FETCH_DECLARED))
+        ship_warm(stage, s.indexed, spv, nw);
     free(spv);
     free(s.cbr.r);
     /* An allocation failing inside the translator comes back as a program it can't translate, with no reason given,

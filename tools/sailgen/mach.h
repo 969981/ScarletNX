@@ -30,11 +30,15 @@
 #define SGX_HAS_VREGS 1
 #endif
 /* SGX_STORED_FORM: a region that is not a JIT unit's is stored and made again from its stored form before its bytes
-   (sgx_pack, sgx_unpack). 0: the machine's assembler takes the region's records as the passes left them, patched in
-   place, and no stored form is made */
+   (sgx_pack, sgx_unpack): the form a region waits in for its function's assembly (sgx_region_hold). 0: the machine's
+   assembler takes the region's records as the passes left them, patched in place; no stored form is made, and a
+   region that waits is held as those records */
 #ifndef SGX_STORED_FORM
 #define SGX_STORED_FORM 1
 #endif
+/* the back end x stores its regions: its machine always does, or x was asked to (SgX.store: a unit made whole, whose
+   regions all wait, which only the stored form's few bytes let a program's do) */
+#define SGX_STORES(x) (SGX_STORED_FORM || (x)->store)
 /* SGX_STATE_RM: a form's memory operand may be the state's field [base + disp], read as the number a register holds
    (x86-64's r/m). Elsewhere a form's memory operand is guest memory's alone (its bytes in the guest's order, which a
    big-endian host reverses), and sgx_fold_state folds nothing */
@@ -266,11 +270,13 @@ typedef struct {
 } SgXInt;
 
 typedef struct {
-    SgXIns ins[SGX_MAXI];
+    /* the region's instructions, values and booleans: in the back end's own room (own, sgx_own), or where the regions
+       of a function wait for its assembly (SgXHeld's room, sgx_region_hold), so that none is copied to be held */
+    SgXIns* ins;
     int n;
-    SgXV v[SGX_MAXV];
+    SgXV* v;
     int nv;
-    SgXBool b[SGX_MAXB];
+    SgXBool* b;
     int nb;
     unsigned features;
     int flags_ins; /* the instruction whose x86 flags the flags are now, -1 for none */
@@ -298,19 +304,26 @@ typedef struct {
     /* sgx_optimize's: what is read, of values and of flags; the state's words a later store covers, marked by now */
     unsigned char vlive[SGX_MAXV + 1], flive[SGX_MAXI + 1];
     unsigned stamp[SGX_STATE_WORDS], now;
-    int next_call[SGX_MAXI + 1]; /* sgx_assemble_region's (SgXAsm's) */
+    int* next_call; /* sgx_assemble_region's (SgXAsm's): n + 1 of them, with the region's instructions */
     /* with count set, what sgx_assemble_region saw of each region once sgx_optimize had run (seen): the instructions
        it kept, by kind, the bytes of their stored form (sgx_pack's, from which the region is made again before it is
        assembled), how many regions, and the bytes of code they became. A load or a store of the state between state_x0 and state_x1 (the guest's general
        registers, as the machine's code says) and a vector form on the state are kinds of their own */
     int count, state_x0, state_x1;
-    /* a region's stored form (sgx_pack): sgx_assemble_region stores each region and makes it again from that before
-       it assembles it, but with direct set (a JIT unit's, made while the game waits) */
+    /* a region's stored form (sgx_pack), on its way to where it is held (sgx_region_hold): each region is stored and
+       made again from that before it is assembled, but with direct set (a JIT unit's, made while the game waits) */
     int direct;
+    int store; /* its regions wait in their stored form whatever the machine (SGX_STORES) */
     struct {
         size_t n;
         unsigned char p[SGX_PACK_MOST];
     } pack;
+    struct {
+        SgXIns ins[SGX_MAXI];
+        SgXV v[SGX_MAXV];
+        SgXBool b[SGX_MAXB];
+        int next_call[SGX_MAXI + 1];
+    } own;
     struct SgXSeen {
         SnxU64 ins, packed, bytes, regions;
         SnxU64 kind[SGX_SEEN_KINDS];
@@ -357,11 +370,17 @@ static inline SgX* sgx(SgCtx* g);
 
 /* ---- appending ---- */
 
+/* a back end that was given no room for its region (one made of zeros) takes its own */
+static inline void sgx_own(SgX* x) {
+    if (x->ins) return;
+    x->ins = x->own.ins, x->v = x->own.v, x->b = x->own.b, x->next_call = x->own.next_call;
+}
 static inline SgXIns* sgx_append(SgX* x, int kind) {
     SgXIns* i;
+    sgx_own(x);
     if (x->n == SGX_MAXI) sg_fail("a block of too many x86 instructions", x->n, SGX_MAXI);
     i = &x->ins[x->n++];
-    if (!SGX_STORED_FORM && sgx_kind_short(kind)) {
+    if (!SGX_STORES(x) && sgx_kind_short(kind)) {
         memset(i, 0, SGX_INS_SHORT);
 #ifdef SGX_CHECK_RECORDS
         memset((unsigned char*)i + SGX_INS_SHORT, 0xA5, sizeof *i - SGX_INS_SHORT);
@@ -378,6 +397,7 @@ static inline SgXIns* sgx_append(SgX* x, int kind) {
 }
 static inline int sgx_vreg(SgX* x, int def, unsigned zab) {
     if (x->nv == SGX_MAXV) sg_fail("a block of too many values", x->nv, SGX_MAXV);
+    sgx_own(x);
     x->v[x->nv].cls = 0;
     x->v[x->nv].g0 = x->v[x->nv].g1 = 0;
     x->v[x->nv].zab = (unsigned char)zab;
@@ -561,6 +581,7 @@ static inline int sgx_xconst(SgX* x, SnxU64 lo, SnxU64 hi) {
 
 static inline SgB sgx_bool(SgX* x, int kind, int v, int cc) {
     if (x->nb == SGX_MAXB) sg_fail("a block of too many bools", x->nb, SGX_MAXB);
+    sgx_own(x);
     if (!x->nb) x->nb = 1; /* 0 is none */
     x->b[x->nb].kind = (unsigned char)kind;
     x->b[x->nb].v = v;
@@ -3548,6 +3569,7 @@ static inline void sgx_unpack(SgX* x, const unsigned char* c) {
     static const SgXIns none = {.dead = 1, .mplace = -1, .flags_from = -1, .fixed = {-1, -1, -1, -1, -1, -1}};
     static const unsigned char widths[8] = {0, 8, 16, 32, 64, 128, 0, 0};
     int i, k, value = 0, src = 0;
+    sgx_own(x);
     x->n = (int)sgx_un_u(&c);
     x->nv = (int)sgx_un_u(&c);
     x->nb = (int)sgx_un_u(&c);
@@ -3644,11 +3666,164 @@ static inline void sgx_unpack(SgX* x, const unsigned char* c) {
     }
 }
 
-/* one region of code (the instructions in x since the last region): dropped what nothing reads, its values given
-   registers, its bytes written after what a's buffer holds. No value lives from one region into the next */
-static inline void sgx_assemble_region(SgXAsm* a, SgX* x) {
+/* ---- a region in two steps: closed where its last instruction is appended (sgx_region_close: what nothing reads
+   dropped, what it is counted), and assembled (sgx_region_assemble: its values given registers, its bytes written after
+   what a's buffer holds) then or later. Between the two a region waits held (sgx_region_hold) and x makes the next
+   ones; taken back (sgx_region_take), it is assembled as it would have been where it was closed, as nothing the
+   assembler reads of a region depends on where its bytes land. No value lives from one region into the next ---- */
+
+/* the region x holds closed: sgx_optimize's passes */
+static inline void sgx_region_close(SgX* x) {
+    sgx_own(x);
+    sgx_optimize(x);
+}
+/* with count set, what a closed region is, counted where it is assembled (so that one never assembled, its function
+   not made, is in no count) */
+static inline void sgx_region_count(SgX* x) {
+    int i;
+    for (i = 0; x->count && i < x->n; ++i) {
+        const SgXIns* s = &x->ins[i];
+        unsigned kind = s->kind;
+        if (s->dead) continue;
+        if ((kind == SGX_K_LOAD || kind == SGX_K_STORE) && s->disp >= x->state_x0 && s->disp < x->state_x1)
+            kind = kind == SGX_K_LOAD ? SGX_SEEN_X_LOAD : SGX_SEEN_X_STORE;
+        if (kind == SGX_K_VEC && s->mstate) kind = SGX_SEEN_V_STATE;
+        ++x->seen.ins;
+        ++x->seen.kind[kind];
+    }
+    if (!x->direct) ++x->seen.regions;
+}
+
+/* a function's regions held between their closing and their assembly, in the order they were closed. Each has a
+   note in p: its size there, what the machine keeps with it (extra bytes, its own: the unit's state its emitters
+   read), and the region: its stored form (sgx_pack's) where the machine has one (SGX_STORED_FORM), else its counts
+   alone, as its records stay where they were made: in the room here (ins, v, b, next_call), where x makes each
+   region after the one before it (sgx_held_begin, sgx_region_hold) and none is copied */
+typedef struct {
+    unsigned char* p;
+    size_t n, cap;
+    size_t regions;
+    size_t most; /* the most bytes held at once since it was made: the notes and the records */
+    SgXIns* ins;
+    SgXV* v;
+    SgXBool* b;
+    int* next_call;
+    size_t ins_n, v_n, b_n, call_n; /* the records the held regions take, and next_call's */
+    size_t ins_cap, v_cap, b_cap, call_cap;
+} SgXHeld;
+static inline void* sgx_held_grow(void* p, size_t* cap, size_t need, size_t each) {
+    size_t to = *cap ? *cap : 1024;
+    if (need <= *cap) return p;
+    while (to < need) to *= 2;
+    p = realloc(p, to * each);
+    if (!p) sg_fail("out of memory for a function's held regions", (long long)to, (long long)each);
+    *cap = to;
+    return p;
+}
+static inline void sgx_held_put(SgXHeld* h, const void* data, size_t size) {
+    h->p = (unsigned char*)sgx_held_grow(h->p, &h->cap, h->n + size, 1);
+    memcpy(h->p + h->n, data, size);
+    h->n += size;
+}
+static inline void sgx_held_get(const unsigned char** c, void* data, size_t size) {
+    memcpy(data, *c, size);
+    *c += size;
+}
+/* x's region is made past the records h holds, with room for the largest region; its value 0 and boolean 0 (none)
+   are the ones before it. Nothing where the machine holds stored forms: x keeps its own room */
+static inline void sgx_held_place(SgX* x, SgXHeld* h) {
+    const SgXV none = x->v ? x->v[0] : (SgXV){0};
+    const SgXBool no = x->b ? x->b[0] : (SgXBool){0};
+    if (SGX_STORES(x)) return;
+    h->ins = (SgXIns*)sgx_held_grow(h->ins, &h->ins_cap, h->ins_n + SGX_MAXI, sizeof *h->ins);
+    h->v = (SgXV*)sgx_held_grow(h->v, &h->v_cap, h->v_n + SGX_MAXV, sizeof *h->v);
+    h->b = (SgXBool*)sgx_held_grow(h->b, &h->b_cap, h->b_n + SGX_MAXB, sizeof *h->b);
+    h->next_call = (int*)sgx_held_grow(h->next_call, &h->call_cap, h->call_n + SGX_MAXI + 1, sizeof *h->next_call);
+    x->ins = h->ins + h->ins_n, x->v = h->v + h->v_n, x->b = h->b + h->b_n, x->next_call = h->next_call + h->call_n;
+    x->v[0] = none;
+    x->b[0] = no;
+}
+/* h holds nothing, and x's next region is its first: where a function starts and where its assembly ends */
+static inline void sgx_held_begin(SgX* x, SgXHeld* h) {
+    h->n = 0;
+    h->regions = 0;
+    h->ins_n = h->v_n = h->b_n = h->call_n = 0;
+    sgx_held_place(x, h);
+}
+static inline void sgx_held_free(SgXHeld* h) {
+    free(h->p), free(h->ins), free(h->v), free(h->b), free(h->next_call);
+    *h = (SgXHeld){0};
+}
+/* the closed region x holds, held after h's others with the machine's extra bytes, and x empty for the next one */
+static inline void sgx_region_hold(SgX* x, SgXHeld* h, const void* extra, size_t extra_size) {
+    size_t bytes;
+    SnxU32 size;
+    const unsigned char extra_n = (unsigned char)extra_size;
+    if (extra_size > 255) sg_fail("a held region's extra bytes past 255", (long long)extra_size, 255);
+    if (SGX_STORES(x)) {
+        x->pack.n = 0;
+        size = (SnxU32)sgx_pack(x);
+        sgx_held_put(h, &size, sizeof size);
+        sgx_held_put(h, &extra_n, 1);
+        sgx_held_put(h, extra, extra_size);
+        sgx_held_put(h, x->pack.p, size);
+    } else {
+        const int counts[3] = {x->n, x->nv, x->nb};
+        size = sizeof counts;
+        sgx_held_put(h, &size, sizeof size);
+        sgx_held_put(h, &extra_n, 1);
+        sgx_held_put(h, extra, extra_size);
+        sgx_held_put(h, counts, sizeof counts);
+        h->ins_n += (size_t)x->n, h->v_n += (size_t)x->nv, h->b_n += (size_t)x->nb, h->call_n += (size_t)x->n + 1;
+    }
+    ++h->regions;
+    bytes = h->n + h->ins_n * sizeof *h->ins + h->v_n * sizeof *h->v + h->b_n * sizeof *h->b +
+            h->call_n * sizeof *h->next_call;
+    if (bytes > h->most) h->most = bytes;
+    x->n = 0;
+    x->nv = 1;
+    x->nb = 1;
+    x->flags_ins = -1;
+    x->unmade = 0;
+    sgx_held_place(x, h);
+}
+/* where h's regions are taken from, one after another: at, its place among the notes (a function's first), and the
+   records before it */
+typedef struct {
+    size_t at;
+    size_t ins, v, b, call;
+} SgXTake;
+/* h's held region at t in x, as it was closed, and where the machine's extra bytes of it are (*extra, in h), t then at
+   the next one. 0 at end (where the regions wanted end: a function's last note's, h's n for all), nothing taken */
+static inline int sgx_region_take(SgX* x, const SgXHeld* h, SgXTake* t, size_t end, const unsigned char** extra) {
+    SnxU32 size;
+    unsigned char extra_size;
+    const unsigned char* c = h->p + t->at;
+    if (t->at >= end) return 0;
+    sgx_held_get(&c, &size, sizeof size);
+    sgx_held_get(&c, &extra_size, 1);
+    *extra = c;
+    c += extra_size;
+    if (SGX_STORES(x)) {
+        sgx_unpack(x, c);
+        x->seen.packed += size;
+    } else {
+        int counts[3];
+        memcpy(counts, c, sizeof counts);
+        x->ins = h->ins + t->ins, x->v = h->v + t->v, x->b = h->b + t->b, x->next_call = h->next_call + t->call;
+        x->n = counts[0], x->nv = counts[1], x->nb = counts[2];
+        t->ins += (size_t)x->n, t->v += (size_t)x->nv, t->b += (size_t)x->nb, t->call += (size_t)x->n + 1;
+    }
+    t->at += sizeof size + 1 + extra_size + size;
+    return 1;
+}
+
+/* the closed region x holds assembled: its values given registers, its bytes written after what a's buffer holds */
+static inline void sgx_region_assemble(SgXAsm* a, SgX* x) {
     int i, k;
     SgXBuf* b = a->b;
+    sgx_own(x);
+    sgx_region_count(x);
     a->x = x;
     if (x->xpool) a->xreserved |= ~0u << x->xpool;
     a->xreserved |= SGX_XCALLEE(a);
@@ -3661,29 +3836,9 @@ static inline void sgx_assemble_region(SgXAsm* a, SgX* x) {
         x->v[i].xmm = -1;
         x->v[i].pinned = 0;
     }
-    sgx_optimize(x);
-    for (i = 0; x->count && i < x->n; ++i) {
-        const SgXIns* s = &x->ins[i];
-        unsigned kind = s->kind;
-        if (s->dead) continue;
-        if ((kind == SGX_K_LOAD || kind == SGX_K_STORE) && s->disp >= x->state_x0 && s->disp < x->state_x1)
-            kind = kind == SGX_K_LOAD ? SGX_SEEN_X_LOAD : SGX_SEEN_X_STORE;
-        if (kind == SGX_K_VEC && s->mstate) kind = SGX_SEEN_V_STATE;
-        ++x->seen.ins;
-        ++x->seen.kind[kind];
-    }
-    if (!x->direct) {
-        ++x->seen.regions;
-        if (SGX_STORED_FORM) {
-            /* the region as it would be held: stored, and made again from its stored form alone before its bytes */
-            x->pack.n = 0;
-            x->seen.packed += sgx_pack(x);
-            sgx_unpack(x, x->pack.p);
-        }
-    }
     const size_t region_at = b->n;
     a->next_call = x->next_call; /* sgx_optimize's liveness made it; a region made again from its stored form here */
-    if (SGX_STORED_FORM) {
+    if (SGX_STORES(x)) {
         a->next_call[x->n] = x->n;
         for (i = x->n - 1; i >= 0; --i)
             a->next_call[i] =
@@ -3882,6 +4037,19 @@ static inline void sgx_assemble_region(SgXAsm* a, SgX* x) {
     x->nb = 1;
     x->flags_ins = -1;
     x->unmade = 0;
+}
+
+/* one region of code (the instructions in x since the last region), closed and assembled where it ends: a region of
+   a JIT unit (direct), of one block or of a function that holds none. One that is not a JIT unit's is stored and made
+   again from its stored form alone before its bytes, where the machine has one */
+static inline void sgx_assemble_region(SgXAsm* a, SgX* x) {
+    sgx_region_close(x);
+    if (SGX_STORES(x) && !x->direct) {
+        x->pack.n = 0;
+        x->seen.packed += sgx_pack(x);
+        sgx_unpack(x, x->pack.p);
+    }
+    sgx_region_assemble(a, x);
 }
 
 /* NZCV of an instruction's flags as 4 bits (N the top), where something reads it as bits (CCMP's choice between it

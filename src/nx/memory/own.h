@@ -117,6 +117,8 @@ u64 own_first_trapped(u64 addr, u64 size);
 /* the owned parts of [addr, addr + size), in address order and clipped to it, into out: how many there are (more
    than max when they didn't all fit). With the producer's lock held, as the resources live while it is */
 u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max);
+/* the changes that added owners so far: a cache of lookups that found no owner holds while the count stays */
+u64 own_adds(void);
 /* the CPU's bytes of [addr, addr + size) copied to dst without touching a trapped page (read through the pool's
    mirror), and its owned parts (clipped, in address order) in out, whose bytes in dst are left as they were: the
    caller copies them from their resources over dst there. How many owned parts there are; more than max when they didn't fit, and
@@ -135,6 +137,7 @@ void own_acquire(u64 addr, u64 size);
 void own_drop(u64 addr, u64 size);
 /* landings so far (each a wait for the GPU: the statistics count them), and whether own_init found traps */
 u64 own_landings(void);
+u64 own_gen(void); /* moves each time some pages become owned by the GPU: a holder of a read asks its own pages then */
 /* the same by what asked for them: the runtime's own access (own_acquire, own_stage), a read of the game's CPU code
    that faulted on an owned page, or a write of it */
 enum { OWN_BY_RUNTIME, OWN_BY_READ, OWN_BY_WRITE, OWN_BY_N };
@@ -206,12 +209,14 @@ typedef struct {
     Own* ent; /* the entries, sorted by lo, apart, under lk */
     _Atomic u32 nown; /* how many: changed under lk with atomic_store_explicit, and read without it (own_any) */
     u32 capown;
-    /* The entries on each 4 MB region of guest memory, changed with them under lk and read without it: the GPU thread
-       reads guest memory through copy_runs, which asked under the lock whether any entry was on each run it read, and
-       with storage buffers kept on the GPU there almost always is one somewhere. Those lock round trips were about 2%
-       of the GPU thread in one game's underground scene. A count of 0 answers for the region without the lock; a
-       reader racing an entry being made finds it or not, as one taking the lock first or second would. NULL: the lock
-       always */
+    /* The entries on each 64 KiB region of guest memory, changed with them under lk and read without it: the GPU
+       thread reads guest memory through copy_runs, which asked under the lock whether any entry was on each run it
+       read, and with storage buffers kept on the GPU there almost always is one somewhere. Those lock round trips were
+       about 2% of the GPU thread in one game's underground scene. A count of 0 answers for the region without the
+       lock; a reader racing an entry being made finds it or not, as one taking the lock first or second would. NULL:
+       the lock always. With 4 MiB regions, a run of game-0f645a44's world took the lock in own_hash about 2,230 times
+       a present, and 98% of those found no entry; with 64 KiB regions, 580 times. 2 M regions for the 128 GiB address
+       space, 8 MiB */
     _Atomic u32* region;
     u64 nregion;
     /* The shadows by page, under trap_lk: leaves of 1 << OWN_SHADOW_LEAF_SHIFT pages, each entry a page's slot + 1 (0 for
@@ -240,6 +245,7 @@ typedef struct {
 #define OWN_INFLIGHT_MAX 32
     u64 inflight[OWN_INFLIGHT_MAX][2];
     _Atomic u32 ninflight;
+    _Atomic u64 gen; /* moves each time pages become owned (cover_nl), under lk; read without it (own_gen) */
 } OwnState;
 extern OwnState g_own;
 /* whether anything is owned: the common case's test, without a lock */
