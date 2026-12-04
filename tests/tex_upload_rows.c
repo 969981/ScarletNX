@@ -270,24 +270,18 @@ int vk_format_attachable(VkFormat f, int depth) {
     return 0;
 }
 /* the ASTC stream on the compute queue (astc.c): no texture here goes to it, so its images take the graphics queue
-   alone and nothing else of it runs. g_stream_fits: the case where it fits, and only the list keeps a load off it */
-static int g_stream_fits;
+   alone and nothing else of it runs */
 int vk_astc_stream_fits(const Surf* t) {
     (void)t;
-    return g_stream_fits;
+    return 0;
 }
-/* this thread records into a list (record.c): the worker of a split run (draw_batches=2), as one case says */
-static int g_listing;
-int vk_rec_listing(void) { return g_listing; }
-/* guest memory with nothing the renderer has pending over it (the stream's check) */
-static int no_mem_pending(u64 a, u64 n) { return (void)a, (void)n, 0; }
 void vk_both_queues(VkSharingMode* mode, u32* count, const u32** families) {
     *mode = VK_SHARING_MODE_EXCLUSIVE;
     *count = 0;
     *families = NULL;
 }
 VkCommandBuffer vk_astc_stream_cmd(void) {
-    fprintf(stderr, "tex_upload took the ASTC stream%s\n", g_listing ? " on a thread that records into a list" : "");
+    fprintf(stderr, "tex_upload took the ASTC stream\n");
     abort();
 }
 VkBuffer vk_astc_stream_bl(u64 size, u64* cap_out) {
@@ -300,8 +294,7 @@ u8* vk_stream_upload(u64 size, u64 align, VkBuffer* buf, u64* off) {
 }
 int vk_release_pending(u64 gva, u64 len) {
     (void)gva, (void)len;
-    if (!g_stream_fits) abort();
-    return 0;
+    abort();
 }
 /* no storage image is kept in the model: a texture's check has none to publish */
 int vk_gfx_image_pending_besides(u64 gva, u64 size, const Surf* self) {
@@ -698,11 +691,7 @@ Surf* vk_rt_find(u64 gva) {
 }
 void vk_rt_note_read(Surf* s) { (void)s; }
 void vk_surf_changed(u64 gva) { (void)gva; }
-/* draw_batches=2 (texture.c's copies for each draw thread): no run is split here */
-_Atomic int g_vk_share_on;
 _Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
-u32 vk_share_serial(void) { return 0; }
-void vk_pool_map_swapped(const Surf* t) { (void)t; }
 u64 vk_sample_hash(u64 gva, u64 len) {
     (void)gva;
     return len;
@@ -2562,25 +2551,6 @@ int main(void) {
         for (u32 y = 0; y < 10; y++)
             for (u32 x = 0; x < 15 * 16; x++)
                 CHECK(astc_out[((z * 10 + y) * 15) * 16 + x] == guest[bl_offset(x, y, z, 15 * 16, 10, 1, 1)]);
-    /* the same level on a split run's worker (draw_batches=2), where the stream would take it: the graphics queue's,
-       as the worker's uses of the texture go into its list, which runs after the stream's batch can be submitted */
-    {
-        const Renderer r = {.mem_pending = no_mem_pending};
-        Surf w = tex(60, 37, 3, 1, 16, 1, 1, 1);
-        w.f.bw = w.f.bh = 4;
-        w.f.conv = VKC_ASTC;
-        g_renderer = &r;
-        g_stream_fits = g_listing = 1;
-        stage_used = nregs = 0;
-        nastc = 0;
-        CHECK(tex_upload(&w) && nregs == 0 && nastc > 0);
-        g_stream_fits = g_listing = 0;
-        g_renderer = NULL;
-        for (u32 z = 0; z < 3; z++)
-            for (u32 y = 0; y < 10; y++)
-                for (u32 x = 0; x < 15 * 16; x++)
-                    CHECK(astc_out[((z * 10 + y) * 15) * 16 + x] == guest[bl_offset(x, y, z, 15 * 16, 10, 1, 1)]);
-    }
     /* an ASTC array of 5 layers: a level at a time over all of them (one game's arrays of 118 layers took 667 ms of the
        GPU a layer at a time), each layer's block rows deswizzled from its own block linear surface, a layer_size
        after the one before */
@@ -2889,16 +2859,6 @@ int main(void) {
     printf("tex_upload_rows: %u checks passed\n", checks);
     return 0;
 }
-/* the split's surface views (draw_batches=2): this test records into no list */
-void vk_surf_before_reset(const Surf* s) { (void)s; }
+/* surface.c's views of the surfaces' layouts */
 VkImageLayout vk_surf_layout(const Surf* s) { return s->layout; }
 
-/* the split run's calls (draw_batches=2, render.c and device.c): this test runs no split */
-int gpu_spec(void) { return 0; }
-void gpu_spec_fail(const char* why) { (void)why; }
-int vk_compute_pending_held(u64 a, u64 n) {
-    (void)a;
-    (void)n;
-    return 0;
-}
-void vk_shared_note(u32 which) { (void)which; }

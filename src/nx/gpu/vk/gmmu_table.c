@@ -19,9 +19,19 @@
    - the parts of a write or of a copied bank that a GPU owner holds, from the owner's resource (own.c).
    The copy path keeps some banks (REC_*), and the resolve does not compare them. At each submit one dispatch
    resolves each record through the table and the log, and counts the answers that are the CPU's and those that are
-   not. Nothing the draws read changes. The table is read while the submission runs, so a change of a mapping during
-   it can show as a difference */
+   not. Nothing the draws read changes.
+
+   A copied bank whose words differ goes to a ring (GtCounts.q), not to a count. The renderer records behind the
+   guest, and a copy reads guest memory as it is at the record: the game's CPU may have written the bank's pages after
+   the write tracking took them in for the record's epoch, for its next submission. The mirror and the log hold the
+   bytes of the epoch, so that copy is newer than they are. The tracking takes a page in once an epoch, so a write
+   after that take shows only in the next epoch. Once the renderer's epoch is past the newest epoch at the record, the
+   tracking has taken in every write before the record, and the bank counts as newer than its epoch where its pages
+   were written after the record's clock, and as differing where they were not (vk_gmmu_resolve_submit).
+
+   The table is read while the submission runs, so a change of a mapping during it can show as a difference */
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 #include "common/platform/thread.h"
 #include "nx/memory/mem.h"
@@ -36,6 +46,7 @@
 #include "nx/gpu/vk/gmmu_resolve_spv.h" /* compiled from gmmu_resolve.comp by the build (cmake/glsl.cmake) */
 
 enum { GT_BLOCKS = 2048, GT_PAGES = GMMU_L2_ENTRIES };
+enum { GT_Q = 8192 }; /* the ring of copied banks that differ (gmmu_resolve.comp's Q_N) */
 #define GT_NONE 0xFFFFFFFFu
 
 /* GtRec.flags (gmmu_resolve.comp): the copy path keeps the bank */
@@ -45,12 +56,18 @@ enum {
                            at gmmu_run, and the game's CPU writes them in the submission */
     REC_NO_COPY = 16,   /* a page that the mirror has no copy of yet: its first copy is at the submission's end, after
                            the resolve */
+    REC_LATER = 32,     /* the mirror took words of a later inline write over the bank in the submission (cbver.c's
+                           vk_cbv_mirror_copy), newer than the draw's bytes, which the log can't take back */
 };
 typedef struct {
     u64 gva, expect;
     u64 block; /* the GPU resolve: the device address of the bank's word in its draw's block */
     u32 size, log, served, flags;
+    u64 cpu;          /* a copied bank's guest CPU address, where its GPU range is one run, else 0 */
+    u32 clock, epoch; /* the write tracking's clock and its newest epoch (vk_ww_epoch_newest) at the record */
 } GtRec;
+/* GtCounts.q: a copied bank whose words differ */
+enum { Q_CPU_LO, Q_CPU_HI, Q_SIZE, Q_CLOCK, Q_GVA_LO, Q_GVA_HI, Q_WORDS, Q_EPOCH, Q_SEQ, Q_WIDTH = 10 };
 /* GtEnt.pad0 */
 enum {
     ENT_SCANNED = 1, /* pages that the game's CPU wrote */
@@ -64,10 +81,12 @@ typedef struct {
     u64 pad1;
 } GtEnt;
 typedef struct {
-    u32 same, differ, covered, cov_diff, comp_same, comp_diff, unaligned, kept, walked, diff_words, last_lo, last_hi;
+    u32 same, differ, covered, cov_diff, comp_same, unaligned, kept, walked, last_lo, last_hi;
+    u32 nq, q[GT_Q][Q_WIDTH]; /* the copied banks that differ: their count, and the ring (Q_SEQ is the count + 1) */
 } GtCounts;
 typedef struct {
     u64 l1, pool, recs, log, counts, mirror;
+    u64 slots, wlog, wbytes; /* MODE_BLOCKS: the composed banks' slots and the inline write log (vk_cbv_compose_flush) */
     u32 mode, nrec;
 } GtParams;
 enum { MODE_COMPARE = 1, MODE_BLOCKS = 2 }; /* gmmu_resolve.comp */
@@ -97,6 +116,18 @@ static struct {
     GtCounts seen; /* the counts at the last log */
     u64 staged;    /* the device address of this submission's records in staging, for the blocks' dispatch */
     u32 nstaged;
+    /* the copies of inline write words into the mirror in this submission (vk_gmmu_copy_in): each one's guest range
+       and its number, and each copied record's guest CPU range and the copies before it (rcpu, rsize, rcin) */
+    u64 (*cin)[3];
+    u32 ncin, capcin, cins;
+    u64* rcpu;
+    u32* rsize;
+    u32* rcin;
+    u64 later; /* the records marked REC_LATER, for the log */
+    /* the ring's entries classified (GtCounts.q), and what they were: differing, their words and the last one's GPU
+       address, newer than their epoch, and lost (the ring went round before they were read) */
+    u32 qseen;
+    u64 qdiff, qwords, qlast, qnewer, qlost;
 } g_gt = {.lk = PMUTEX_INIT};
 
 /* first-level entry i's block again, from the CPU's table: made where the CPU has one and this none */
@@ -214,15 +245,30 @@ static void log_scanned(u64 cpu, u64 n) {
     log_add(cpu, n, 1);
 }
 int vk_gmmu_resolve_on(void) { return vk_mirror_sync_on() && make(); }
-void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block) {
-    if (!vk_gmmu_resolve_on()) return;
-    if (g_gt.nrec == g_gt.caprec) {
+static void rec_grow(void);
+void vk_gmmu_rec_compose(u64 gva, u32 size, u64 slot, u32 seq, u64 block) {
+    if (g_gt.nrec == g_gt.caprec) rec_grow();
+    g_gt.rec[g_gt.nrec++] =
+        (GtRec){.gva = gva, .expect = slot, .block = block, .size = size, .served = 2, .clock = seq};
+}
+static void rec_grow(void) {
+    {
         const u32 c = g_gt.caprec ? g_gt.caprec * 2 : 4096;
         GtRec* grown = realloc(g_gt.rec, (size_t)c * sizeof *grown);
-        if (!grown) fatal("Out of memory for the GPU MMU table's records");
+        u64* rcpu = grown ? realloc(g_gt.rcpu, (size_t)c * sizeof *rcpu) : NULL;
+        if (rcpu) g_gt.rcpu = rcpu;
+        u32* rsize = rcpu ? realloc(g_gt.rsize, (size_t)c * sizeof *rsize) : NULL;
+        if (rsize) g_gt.rsize = rsize;
+        u32* rcin = rsize ? realloc(g_gt.rcin, (size_t)c * sizeof *rcin) : NULL;
+        if (!rcin) fatal("Out of memory for the GPU MMU table's records");
+        g_gt.rcin = rcin;
         g_gt.rec = grown;
         g_gt.caprec = c;
     }
+}
+void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block) {
+    if (!vk_gmmu_resolve_on()) return;
+    if (g_gt.nrec == g_gt.caprec) rec_grow();
     if (!g_settings.draw_state_check) { /* the address alone */
         g_gt.rec[g_gt.nrec++] =
             (GtRec){.gva = gva, .expect = expect, .block = block, .size = size, .served = served != 0};
@@ -258,11 +304,81 @@ void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block) {
     for (u64 pg = gva >> 12, pe = (gva + (size ? size : 1) - 1) >> 12; !served && !flags && pg <= pe; pg++)
         if (!gmmu_translate(pg << 12)) flags |= REC_NO_GUEST;
     if (!served && !(flags & REC_NO_GUEST) && !vk_mirror_synced(cpu, size)) flags |= REC_NO_COPY;
-    g_gt.rec[g_gt.nrec++] = (GtRec){
-        .gva = gva, .expect = expect, .block = block, .size = size, .log = log, .served = served != 0, .flags = flags};
+    g_gt.rcpu[g_gt.nrec] = served || flags ? 0 : cpu;
+    g_gt.rsize[g_gt.nrec] = size;
+    g_gt.rcin[g_gt.nrec] = g_gt.cins;
+    g_gt.rec[g_gt.nrec++] = (GtRec){.gva = gva,
+                                    .expect = expect,
+                                    .block = block,
+                                    .size = size,
+                                    .log = log,
+                                    .served = served != 0,
+                                    .flags = flags,
+                                    .cpu = cpu && gmmu_run(gva, size, &(u64){0}) == size ? cpu : 0,
+                                    .clock = vk_ww_now(),
+                                    .epoch = vk_ww_epoch_newest()};
+}
+void vk_gmmu_copy_in(u64 cpu, u64 size) {
+    if (g_gt.on <= 0 || !g_settings.draw_state_check || !size) return;
+    if (g_gt.ncin == g_gt.capcin) {
+        const u32 c = g_gt.capcin ? g_gt.capcin * 2 : 256;
+        u64(*grown)[3] = realloc(g_gt.cin, (size_t)c * sizeof *grown);
+        if (!grown) fatal("Out of memory for the GPU MMU table's copies of inline words");
+        g_gt.cin = grown;
+        g_gt.capcin = c;
+    }
+    g_gt.cin[g_gt.ncin][0] = cpu;
+    g_gt.cin[g_gt.ncin][1] = size;
+    g_gt.cin[g_gt.ncin++][2] = g_gt.cins + 1;
+}
+void vk_gmmu_copy_in_end(void) {
+    if (g_gt.ncin && g_gt.cin[g_gt.ncin - 1][2] == g_gt.cins + 1) g_gt.cins++;
+}
+/* the copied records that a later copy of inline words into the mirror came over (REC_LATER): the mirror the resolve
+   reads holds those words, which no log entry before the record can take back */
+static void mark_later(void) {
+    for (u32 i = 0; i < g_gt.nrec && g_gt.ncin; i++) {
+        const u64 a = g_gt.rcpu[i], e = a + g_gt.rsize[i];
+        if (!a || g_gt.rec[i].served || g_gt.rec[i].flags) continue;
+        for (u32 k = 0; k < g_gt.ncin; k++)
+            if (g_gt.cin[k][2] > g_gt.rcin[i] && g_gt.cin[k][0] < e && a < g_gt.cin[k][0] + g_gt.cin[k][1]) {
+                g_gt.rec[i].flags |= REC_LATER;
+                g_gt.later++;
+                break;
+            }
+    }
+    g_gt.ncin = 0;
+    g_gt.cins = 0;
+}
+/* the ring's entries whose record's newest epoch the calling thread's checks are past: a bank whose pages the game's CPU wrote after its
+   record's clock is newer than its epoch, any other differs. The tracking's answer -1 (it can't tell) counts as
+   differing. The entries are in the order of their records, so the first one not ready stops it */
+static void classify(void) {
+    vk_devmem_invalidate(g_gt.mem[2], 0, VK_WHOLE_SIZE);
+    const u32 n = g_gt.counts->nq, epoch = vk_ww_epoch();
+    if (n - g_gt.qseen > GT_Q) { /* the ring went round: those entries are gone */
+        g_gt.qlost += n - g_gt.qseen - GT_Q;
+        g_gt.qseen = n - GT_Q;
+    }
+    for (; g_gt.qseen != n; g_gt.qseen++) {
+        const u32* e = g_gt.counts->q[g_gt.qseen % GT_Q];
+        if (e[Q_SEQ] != g_gt.qseen + 1 || (i32)(epoch - e[Q_EPOCH]) <= 0) break; /* not written yet, or too new */
+        const u64 cpu = (u64)e[Q_CPU_HI] << 32 | e[Q_CPU_LO];
+        if (cpu && vk_written_since(GP(cpu), e[Q_SIZE], e[Q_CLOCK]) > 0) {
+            g_gt.qnewer++;
+            continue;
+        }
+        g_gt.qdiff++;
+        g_gt.qwords += e[Q_WORDS];
+        g_gt.qlast = (u64)e[Q_GVA_HI] << 32 | e[Q_GVA_LO];
+    }
 }
 void vk_gmmu_resolve_submit(void) {
     if (g_gt.on <= 0) return;
+    if (g_settings.draw_state_check) {
+        mark_later();
+        classify();
+    }
     pm_lock(&g_gt.lk);
     const u32 nent = g_gt.nent;
     const u64 nbytes = g_gt.nbytes;
@@ -324,7 +440,12 @@ void vk_gmmu_resolve_blocks(VkCommandBuffer up) {
     if (g_gt.on <= 0 || !g_gt.nstaged) return;
     const u32 nrec = g_gt.nstaged;
     g_gt.nstaged = 0;
-    const GtParams pc = {.l1 = g_gt.addr[0],
+    u64 slots = 0, wlog = 0, wbytes = 0;
+    vk_cbv_compose_params(&slots, &wlog, &wbytes);
+    const GtParams pc = {.slots = slots,
+                         .wlog = wlog,
+                         .wbytes = wbytes,
+                         .l1 = g_gt.addr[0],
                          .pool = g_gt.addr[1],
                          .recs = g_gt.staged,
                          .counts = g_gt.addr[2],
@@ -357,17 +478,37 @@ void vk_gmmu_resolve_blocks(VkCommandBuffer up) {
 void vk_gmmu_log(double presents) {
     if (g_gt.on <= 0) return;
     vk_devmem_invalidate(g_gt.mem[2], 0, VK_WHOLE_SIZE);
-    const GtCounts c = *g_gt.counts, s = g_gt.seen;
+    GtCounts c, s = g_gt.seen; /* the counts alone, not the ring */
+    memcpy(&c, g_gt.counts, offsetof(GtCounts, nq));
     g_gt.seen = c;
 #define D(f) ((double)(c.f - s.f) / presents)
     LOG("vulkan: the GPU resolve check: a present: banks the mirror served: the same address %.0f, another %.0f, under a "
         "write of the log %.0f (of them composed with another word %.0f); banks copied: composed the same %.0f, "
         "differing %.0f (%.0f words), kept on the copy path %.0f, not compared %.0f, through the whole log %.0f (the "
         "last that differed at GPU 0x%llx); the log %.0f writes, %.0f pages the CPU wrote; %u table blocks, %llu "
-        "entries found none left\n",
-        D(same), D(differ), D(covered), D(cov_diff), D(comp_same), D(comp_diff), D(diff_words), D(kept), D(unaligned),
-        D(walked), (unsigned long long)c.last_hi << 32 | c.last_lo, (double)g_gt.logged / presents,
-        (double)g_gt.scanned / presents, g_gt.nblocks, (unsigned long long)g_gt.full);
+        "entries found none left; %.0f kept for a later copy of inline words into the mirror; %.0f newer than their "
+        "epoch (the game's CPU wrote their pages after the record; %llu in all since the last report), %.0f lost from the ring (counted as differing)\n",
+        D(same), D(differ), D(covered), D(cov_diff), D(comp_same), (double)(g_gt.qdiff + g_gt.qlost) / presents,
+        (double)g_gt.qwords / presents, D(kept), D(unaligned), D(walked),
+        (unsigned long long)(g_gt.qlast ? g_gt.qlast : (u64)c.last_hi << 32 | c.last_lo),
+        (double)g_gt.logged / presents, (double)g_gt.scanned / presents, g_gt.nblocks, (unsigned long long)g_gt.full,
+        (double)g_gt.later / presents, (double)g_gt.qnewer / presents, (unsigned long long)g_gt.qnewer,
+        (double)g_gt.qlost / presents);
 #undef D
-    g_gt.logged = g_gt.scanned = 0;
+    g_gt.logged = g_gt.scanned = g_gt.later = 0;
+    g_gt.qdiff = g_gt.qwords = g_gt.qnewer = g_gt.qlost = 0;
+}
+/* the check's last report as the game closes (vk_save): a new epoch, which this thread's checks see, so that the
+   ring's entries that the GPU wrote are classified, and the counts of the presents since the last report */
+void vk_gmmu_log_exit(void) {
+    if (g_gt.on <= 0 || !g_settings.draw_state_check) return;
+    vk_lock(); /* the renderer thread lets it go between its records */
+    vk_ww_new_epoch();
+    classify();
+    const u32 presents = g_vk_present % 600 ? g_vk_present % 600 : 600;
+    LOG("vulkan: the GPU resolve check as the game closes, over the last %u presents (%u banks in the ring not "
+        "classified):\n",
+        presents, g_gt.counts->nq - g_gt.qseen);
+    vk_gmmu_log(presents);
+    vk_unlock();
 }

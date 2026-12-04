@@ -1626,29 +1626,6 @@ setting Tex ix
     help draw_state_check, each texture taken from an entry is resolved again and compared. 2 = also an index from
     help the entries' guest granules, which the log of the events clears, in place of a read of each entry's
     help generations at its check (with draw_state_check, both, and compared). 0 = option A's slots
-setting Pool map shadow
-    key pool_map_shadow
-    int 0 1
-    default 0
-    startup
-    words Off|On
-    help 1 = the renderer keeps a record of what each texture and sampler header of the game's pools resolved to, which
-    help the header's writes, surface changes, draws into a cropped target, the scale, image swaps and views destroyed
-    help clear, and compares each draw's textures with the records it holds. The log counts the agreements and the
-    help differences by cause every 600 presents, and with draw_state_check=1 names the first differences. Draws still
-    help use their own textures, so nothing on the screen changes. Slow: for checking the map that bindless textures
-    help will read
-setting Texture events shadow
-    key tex_events_shadow
-    int 0 1
-    default 0
-    startup
-    words Off|On
-    help 1 = each texture a draw keeps is also judged by the generations by address of the writes over its memory (the
-    help CPU's, the GPU side's, results added, targets drawn, surfaces made or freed): unchanged generations claim its
-    help texels are current. The renderer still checks each texture as before, and the log counts every 600 presents the
-    help claims each check contradicted, and with draw_state_check=1 names the first ones. Nothing on the screen changes.
-    help Slow: for checking the events that bindless textures will take (docs/dev/draw-cost.md, item 7b)
 setting Texture events
     key tex_events
     int 0 1
@@ -2037,19 +2014,6 @@ setting Constant buffer windows
     help smashes its stack with them. 1 = windows on lavapipe too, which needs Mesa's LP_PERF=no_rast_linear (a test
     help runs it so); a GPU that can't take them binds them one by one and says why. 0 = each constant buffer bound
     help one by one
-setting Draw batches
-    key draw_batches
-    int 0 2
-    default 0
-    startup
-    words Off|On|Split
-    help 1 = with the renderer thread, the draw records that follow a draw go to a worker thread as a batch,
-    help which sets them up into a command list of its own, while the renderer thread waits; the renderer thread then
-    help puts the list into the recording ring. A step to setting batches up in parallel
-    help (docs/dev/parallel-draw-batches.md): it gains nothing yet
-    help 2 = a long run of draw records is split in two: the renderer thread draws the first half, and the worker thread
-    help the second half into its list at the same time. Their calls into the shared parts of the renderer take a
-    help lock in turn. In one game's busiest scene, 2 ran about 6% faster than 0
 setting Draw timing
     key draw_timing
     int 0 1
@@ -2113,19 +2077,6 @@ setting GPU split
     help 1 = the renderer sets up draws on a thread of its own, while the GPU thread reads the game's commands ahead
     help of it (gpu/gpu_queue.c). 0 = the GPU thread does both, one after the other. 2 = each, as it measures faster:
     help the game's work a present on the two threads against on one, with the other tried for a moment now and then
-
-setting Draw prep
-    key draw_prep
-    int 0 2
-    default 0
-    startup
-    words Off|On|Auto
-    help 1 = with the renderer thread, a thread of its own resolves the next draw's shaders, targets,
-    help textures and pipeline (the draw's state an earlier draw kept) while the renderer thread records the binds of
-    help the draw before it (gpu/vk/prep.c). A draw whose resolve needs more, or whose stamps moved, is resolved on the
-    help renderer thread as before. With draw_state_check=1 each result is compared with the renderer's own resolve.
-    help 2 = each, as it measures faster: the renderer thread's time a present with the thread against without it,
-    help with the other tried for a moment now and then (a CPU with few cores may lose time with it)
 
 setting Compute dispatches
     key compute

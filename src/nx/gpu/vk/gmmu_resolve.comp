@@ -9,11 +9,16 @@
    - A bank the CPU served from the mirror: the resolve's address must be the CPU's. Where an entry before the draw
      covers it, its composed words must be the mirror's.
    - A bank the CPU refused, and took a copy of: the composed words must be the copy's. The copy path keeps the banks
-     that the record marks (Rec.flags), and the resolve does not compare them.
+     that the record marks (Rec.flags), and the resolve does not compare them. One whose words differ goes to the ring
+     (Counts.q), which gmmu_table.c classifies later: the game's CPU may have written its pages after its epoch.
    The counts go to host memory.
    Step B (MODE_BLOCKS): a second dispatch, in the upload command buffer before the draws, writes each
    bank's address into its word of the draw's block (Rec.block): the mirror's address that it resolves for a bank the
-   mirror served, the copy's for one the CPU copied. CMake compiles it into SPIR-V at build time (cmake/glsl.cmake). */
+   mirror served, the copy's for one the CPU copied. A bank that the CPU sent to be composed (Rec.served 2, D2b of the
+   G2 design) gets its bytes here first: the mirror's bytes of its guest run into its slot (Params.slots + Rec.expect),
+   then the newest word of the inline write log before its draw (Rec.clock entries of Params.wlog) over each word, as
+   cbv_words.comp does for a ring version. Its word in the block is the slot's address. CMake compiles it into SPIR-V
+   at build time (cmake/glsl.cmake). */
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -24,10 +29,23 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Wor
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Slot {
     uint w[2];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Out {
+    uint w[];
+};
+/* an entry of the inline write log (cbver.c's CbvLogEnt) */
+struct WEnt {
+    uint64_t cpu; /* the guest address written: on a word, and in one guest page */
+    uint off;     /* its bytes' offset in the log's bytes */
+    uint size;    /* a multiple of 4 */
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer WLog {
+    WEnt e[];
+};
 /* Rec.flags: the copy path keeps the bank */
 const uint REC_OWNED_MANY = 4u; /* more parts that a GPU owner holds than the log takes */
 const uint REC_NO_GUEST = 8u;   /* a GPU page with no guest page: the mirror holds none of its pages */
 const uint REC_NO_COPY = 16u;   /* a page that the mirror has no copy of yet: its first is at the submission's end */
+const uint REC_LATER = 32u;     /* the mirror took a later inline write's words over it in the submission */
 struct Rec {
     uint64_t gva;    /* the bank's guest GPU address */
     uint64_t expect; /* the CPU's answer: the mirror's address, or its copy's */
@@ -36,6 +54,9 @@ struct Rec {
     uint log;        /* the log's entries before its draw */
     uint served;     /* 1: the mirror served it, 0: a copy */
     uint flags;
+    uint64_t cpu; /* a copied bank's guest CPU address, where its GPU range is one run, else 0 */
+    uint clock;   /* the write tracking's clock at the record */
+    uint epoch;   /* the write tracking's newest epoch at the record */
 };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Recs {
     Rec r[];
@@ -56,13 +77,13 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer Counts {
     uint covered;   /* served: an entry before the draw covers it */
     uint cov_diff;  /* served and covered: a composed word is not the mirror's */
     uint comp_same; /* refused: the composed words are the copy's */
-    uint comp_diff; /* refused: some word differs */
     uint unaligned; /* an entry or the bank not on 4 bytes, or the bank over MAX_PAGES pages: not compared */
     uint kept;      /* refused, and the copy path keeps it (Rec.flags) */
     uint walked;    /* compared through the whole log: more entries cover it than s_hits holds */
-    uint diff_words;
     uint last_lo; /* the guest GPU address of the last that differed */
     uint last_hi;
+    uint nq;  /* the copied banks that differ, each to the ring q (gmmu_table.c's GtCounts) */
+    uint q[]; /* Q_N entries of Q_WIDTH words: cpu lo, cpu hi, size, clock, gva lo, gva hi, words, epoch, seq, pad */
 };
 layout(push_constant) uniform Params {
     uint64_t l1;     /* 65,536 words: the second-level block of each first-level entry, or ~0 */
@@ -71,10 +92,14 @@ layout(push_constant) uniform Params {
     uint64_t log;
     uint64_t counts;
     uint64_t mirror; /* the mirror's address of guest address 0 */
+    uint64_t slots;  /* MODE_BLOCKS: the slots of the composed banks, or 0 */
+    uint64_t wlog;   /* and the inline write log's entries and bytes */
+    uint64_t wbytes;
     uint mode;       /* MODE_COMPARE or MODE_BLOCKS */
     uint nrec;       /* the records: the workgroups are 65,535 in x, and rows of them in y */
 } p;
 const uint MODE_COMPARE = 1u, MODE_BLOCKS = 2u;
+const uint Q_N = 8192u, Q_WIDTH = 10u; /* gmmu_table.c's GT_Q and Q_WIDTH */
 
 const uint NONE = 0xFFFFFFFFu;
 const uint MAX_HITS = 256u;
@@ -82,7 +107,7 @@ const uint MAX_PAGES = 32u;
 
 shared uint s_hits[MAX_HITS];
 shared uint s_pg[MAX_PAGES]; /* the guest page of each GPU page of the bank */
-shared uint s_nhits, s_bad, s_odd, s_cov;
+shared uint s_nhits, s_bad, s_odd, s_cov, s_words;
 
 uint guest_page(uint64_t pg) {
     uint blk = Words(p.l1).w[uint(pg >> 12)];
@@ -95,6 +120,62 @@ void main() {
     if (at >= p.nrec) return;
     Rec r = Recs(p.recs).r[at];
     uint lid = gl_LocalInvocationID.x;
+    if (p.mode == MODE_BLOCKS && r.served == 2u) { /* composed: the whole workgroup */
+        if (r.block == 0ul || p.slots == 0ul) return;
+        uint64_t first = r.gva >> 12, last = (r.gva + uint64_t(max(r.size, 1u)) - 1ul) >> 12;
+        uint g0 = guest_page(first);
+        bool run = g0 != NONE;
+        for (uint64_t pg = first + 1ul; run && pg <= last; pg++) run = guest_page(pg) == g0 + uint(pg - first);
+        uint64_t dst = p.slots + r.expect;
+        if (!run) { /* the mapping went after the record: the mirror's base, an address that never faults */
+            if (lid == 0u) {
+                Slot(r.block).w[0] = uint(p.mirror);
+                Slot(r.block).w[1] = uint(p.mirror >> 32);
+            }
+            return;
+        }
+        uint64_t lo = (uint64_t(g0) << 12) + (r.gva & 4095ul), hi = lo + uint64_t(r.size);
+        Words src = Words(p.mirror + lo);
+        Out o = Out(dst);
+        for (uint k = lid; k < r.size / 4u; k += 64u) o.w[k] = src.w[k];
+        if (lid == 0u) s_nhits = 0u;
+        barrier();
+        WLog lg = WLog(p.wlog);
+        for (uint i = lid; i < r.clock; i += 64u) {
+            WEnt e = lg.e[i];
+            if (e.cpu < hi && e.cpu + uint64_t(e.size) > lo) {
+                uint k = atomicAdd(s_nhits, 1u);
+                if (k < MAX_HITS) s_hits[k] = i;
+            }
+        }
+        barrier();
+        uint nh = s_nhits;
+        for (uint k = lid; nh != 0u && k < r.size / 4u; k += 64u) {
+            uint64_t a = lo + uint64_t(k) * 4ul;
+            uint best = NONE;
+            if (nh <= MAX_HITS) {
+                for (uint h = 0u; h < nh; h++) {
+                    uint i = s_hits[h];
+                    WEnt e = lg.e[i];
+                    if (a >= e.cpu && a < e.cpu + uint64_t(e.size) && (best == NONE || i > best)) best = i;
+                }
+            } else { /* more entries than the list holds: the newest that covers the word, from the whole log */
+                for (uint i = r.clock; best == NONE && i > 0u; i--) {
+                    WEnt e = lg.e[i - 1u];
+                    if (a >= e.cpu && a < e.cpu + uint64_t(e.size)) best = i - 1u;
+                }
+            }
+            if (best != NONE) {
+                WEnt e = lg.e[best];
+                o.w[k] = Words(p.wbytes + uint64_t(e.off) + (a - e.cpu)).w[0];
+            }
+        }
+        if (lid == 0u) {
+            Slot(r.block).w[0] = uint(dst);
+            Slot(r.block).w[1] = uint(dst >> 32);
+        }
+        return;
+    }
     if (p.mode == MODE_BLOCKS) {
         if (lid != 0u || r.block == 0ul) return;
         uint64_t got = r.expect;
@@ -115,6 +196,7 @@ void main() {
         s_nhits = 0u;
         s_bad = 0u;
         s_cov = 0u;
+        s_words = 0u;
         s_odd = (r.gva & 3ul) != 0ul || (r.size & 3u) != 0u ? 1u : 0u;
     }
     barrier();
@@ -165,7 +247,7 @@ void main() {
         /* under a write of the log: composed, and compared with the mirror's bytes that it read */
         if (lid == 0u) atomicAdd(c.covered, 1u);
     }
-    if (r.served == 0u && (r.flags & (REC_OWNED_MANY | REC_NO_GUEST | REC_NO_COPY)) != 0u) {
+    if (r.served == 0u && (r.flags & (REC_OWNED_MANY | REC_NO_GUEST | REC_NO_COPY | REC_LATER)) != 0u) {
         if (lid == 0u) atomicAdd(c.kept, 1u);
         return;
     }
@@ -202,19 +284,28 @@ void main() {
             }
         }
         if (v != want.w[k]) {
-            if (r.served == 0u) atomicAdd(c.diff_words, 1u);
+            if (r.served == 0u) atomicAdd(s_words, 1u);
             s_bad = 1u;
         }
     }
     barrier();
     if (lid != 0u) return;
-    if (s_bad != 0u) {
-        if (r.served != 0u)
-            atomicAdd(c.cov_diff, 1u);
-        else
-            atomicAdd(c.comp_diff, 1u);
+    if (s_bad != 0u && r.served != 0u) {
+        atomicAdd(c.cov_diff, 1u);
         c.last_lo = uint(r.gva);
         c.last_hi = uint(r.gva >> 32);
+    } else if (s_bad != 0u) { /* to the ring: its seq last */
+        uint q = atomicAdd(c.nq, 1u), b = (q % Q_N) * Q_WIDTH;
+        c.q[b + 0u] = uint(r.cpu);
+        c.q[b + 1u] = uint(r.cpu >> 32);
+        c.q[b + 2u] = r.size;
+        c.q[b + 3u] = r.clock;
+        c.q[b + 4u] = uint(r.gva);
+        c.q[b + 5u] = uint(r.gva >> 32);
+        c.q[b + 6u] = s_words;
+        c.q[b + 7u] = r.epoch;
+        memoryBarrierBuffer();
+        c.q[b + 8u] = q + 1u;
     } else if (r.served == 0u) {
         atomicAdd(c.comp_same, 1u);
     }

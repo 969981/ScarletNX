@@ -166,6 +166,7 @@ void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) { abort();
 int vk_guest_read_ahead(u64 gva, u64 size, VkBuffer buf, u64 at) { abort(); }
 int vk_guest_read_device(u64 gva, u64 size, VkBuffer buf, u64 at) { abort(); }
 u64 vk_hash(const void* p, u64 size) { abort(); }
+_Atomic int g_cbv_any; /* renderer.c's: no inline constant buffer writes are kept here */
 u64 vk_hash_copy(void* dst, const void* src, u64 size) { abort(); }
 void vk_land_through(u64 value) { abort(); }
 u64 vk_last_submit(void) { abort(); }
@@ -297,9 +298,5 @@ int main(void) {
 /* the draw slot of this thread (render.c): this test sets up no draws on a worker */
 _Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
 
-/* the split run's calls (draw_batches=2, render.c and device.c): this test runs no split */
-_Atomic int g_vk_share_on;
-void vk_shared_note(u32 which) { (void)which; }
-void vk_share_lock(void) {}
-u32 vk_share_serial(void) { return 0; } /* no split runs here */
+/* render.c's and device.c's calls: this test makes none of them */
 u32 vk_uma_prep_mark(void) { return 0; }

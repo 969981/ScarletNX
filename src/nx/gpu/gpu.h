@@ -388,6 +388,7 @@ int gmem_write(u64 gva, const void* src, u64 size);
 int gmem_write_by(u64 gva, const void* src, u64 size, int kind, u32 format, u64 surface);
 /* a constant buffer upload (LOAD_CONSTANT_BUFFER): gmem_write, stamped with gpu_mem_written_cb */
 int gmem_write_cb(u64 gva, const void* src, u64 size);
+int gmem_write_cb_run(u32 n, const u64* gva, const u8* const* src, const u64* size, u64 lo, u64 hi, int whole);
 /* gmem_read and gmem_write in halves, for a copy made of many small runs (a block linear row's 16 byte runs): the
    hooks once over the span the runs fall in (gmem_need before reading it, gmem_before_write before writing it and
    gpu_mem_written after), then the runs without them */
@@ -631,13 +632,6 @@ extern volatile u64 g_gpu_submits;
    that names it, before the wait, and NULL after. Ignored on other threads: 1 on the GPU thread */
 int gpu_wait_note(const char* what, u64 value);
 int gpu_on_thread(void); /* 1 on the GPU thread */
-/* a resolve ahead of the renderer thread on this thread (vk/prep.c): guest reads that would land results or wait
-   give zeros and fail it. gpu_spec_end: 1 when nothing failed, why the first failure's reason */
-void gpu_spec_begin(void);
-int gpu_spec_end(const char** why);
-int gpu_spec(void);
-int gpu_spec_failed(void);
-void gpu_spec_fail(const char* why);
 /* the stall watchdog's report of what the GPU thread and each channel with queued jobs are doing. Any thread */
 void gpu_report_stall(void);
 /* guest memory [cpu_addr, cpu_addr + len) changed without a write the host's write tracking sees: decommitted pages,
@@ -648,6 +642,21 @@ extern void (*g_gpu_mem_changed)(u64 cpu_addr, u64 len); /* the renderer's side 
    results overlap (size > 0), and before anything the game can observe (gpu_signal_point, size 0). whole: the caller
    writes every byte of [gva, gva + size) (gmem_write, gmem_before_write's own argument) */
 extern void (*g_gpu_before_write)(u64 gva, u64 size, int whole);
+/* The renderer's side of a run of n inline constant buffer writes (gmem_write_cb_run, gmem_write_cb_now), each
+   size[i] bytes at src[i] for gva[i]. after 0: before the write of guest memory, 1 when the renderer took them (guest
+   memory is not written now). after 1: after that write, for a renderer that takes them also where it writes guest
+   memory (its check). NULL where the renderer has none */
+extern int (*g_gpu_cb_write)(u32 n, const u64* gva, const u8* const* src, const u64* size, int after);
+/* The renderer's read of [gva, gva + size) into dst where it holds inline constant buffer writes there that guest
+   memory does not have: 1 when it read them, 0 when the caller reads as it would (which lands them) */
+extern int (*g_gpu_cb_read)(u64 gva, void* dst, u64 size);
+/* The renderer's side of a write of guest memory [cpu, cpu + size) that the runtime is about to make itself (not
+   through gmem_write and its gmem_before_write): the inline constant buffer writes that it holds there land first, as
+   the runtime's write is the newer. site is the code that writes. NULL where the renderer has none */
+extern void (*g_gpu_cb_land)(u64 cpu, u64 size, const void* site);
+/* call before the runtime writes guest memory [cpu, cpu + size) directly, with memcpy to GP() and a
+   gpu_mem_written_cpu after it */
+void gpu_mem_will_write_cpu(u64 cpu, u64 size);
 extern _Atomic int g_gpu_releases; /* the renderer holds releases waiting to happen (renderer.h release_need) */
 /* what a change of backing changes (g_gpu_mapping_begin's kind) */
 enum {

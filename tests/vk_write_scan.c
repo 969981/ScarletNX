@@ -83,6 +83,7 @@ u8* gmem_ptr(u64 gva, u64 size) { abort(); }
 u8* gmem_ptr_untracked(u64 gva, u64 size) { abort(); }
 int gmem_read(u64 gva, void* dst, u64 size) { abort(); }
 int gpu_mem_dirty_since(u64 since, u64 a, u64 sz) { abort(); }
+_Atomic int g_cbv_any; /* no renderer.c here: no inline constant buffer write is pending */
 u64 gpu_mem_generation(void) { abort(); }
 void gpu_mem_written_cpu(u64 cpu, u64 size) { abort(); }
 void gpu_mem_written_shader(u64 gva, u64 size) { abort(); }
@@ -297,10 +298,6 @@ int main(void) {
     return 0;
 }
 
-/* the split run's calls (draw_batches=2, render.c and device.c): this test runs no split */
-_Atomic int g_vk_share_on;
+/* render.c's and device.c's calls: this test makes none of them */
 _Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
-void vk_shared_note(u32 which) { (void)which; }
-void vk_share_lock(void) {}
-u32 vk_share_serial(void) { return 0; } /* no split runs here */
 u32 vk_uma_prep_mark(void) { return 0; }

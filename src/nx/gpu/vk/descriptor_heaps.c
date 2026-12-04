@@ -112,9 +112,7 @@ typedef struct {
     VkDescriptorHeapCacheTag cache_frame;
     int exhausted[VK_FRAMES];
     u8 *scratch, *sampler_bytes;
-    /* What each recording stream (g_vk_slot) bound. With draw_batches=1 or 2 a worker records into a list that
-       goes into the ring after the renderer thread's commands, while both record: one stream's binds and classic
-       commands say nothing about the other's (vk_descriptor_heaps_stream_reset) */
+    /* What each recording stream (g_vk_slot) bound */
     struct {
         u32 begun, buffer_begun;
         _Atomic u64 epoch;
@@ -145,6 +143,8 @@ static_assert(SH_PUSH_CB_WINDOW + 36 <= 168 && 168 + 8 <= SH_PUSH_CB_WINDOW_FS, 
 static_assert(SH_PUSH_CB_WINDOW_FS + 36 <= 216 && 216 + 8 <= SH_PUSH_BYTES_WINDOWS,
               "the fragment window offsets' slot");
 static_assert(SH_PUSH_TEX_WORDS + 8 <= 232 && 232 + 8 <= SH_PUSH_BYTES_TABLE, "the texture words' free half");
+static_assert(SH_PUSH_BLOCK_AT_HEAPS >= SH_PUSH_CB_WINDOW_FS + 36 && SH_PUSH_BLOCK_AT_HEAPS + 4 <= 216,
+              "the block's place with heaps: clear of the fragment bank offsets and the fragment set's slot");
 static_assert(SH_PUSH_BYTES_TABLE <= 240 && 256 <= VK_DESCRIPTOR_HEAP_PUSH_SIZE, "the bytes after the push block");
 static HeapState g_heaps;
 /* Every word of every stage's last table forgotten: at a new frame (the frame's offsets go with its arena), when an
@@ -1585,12 +1585,6 @@ void vk_descriptor_heaps_invalidate(void) {
     atomic_store_explicit(&g_heaps.stream[g_vk_slot].active, 0, memory_order_relaxed);
 }
 void vk_descriptor_heaps_buffer_bound(u32 begun) { if (g_heaps.ready) g_heaps.stream[g_vk_slot].buffer_begun = begun; }
-void vk_descriptor_heaps_stream_reset(u32 slot) {
-    if (slot >= VK_RC_SLOTS) return;
-    g_heaps.stream[slot].begun = g_heaps.stream[slot].buffer_begun = 0;
-    atomic_fetch_add_explicit(&g_heaps.stream[slot].epoch, 1, memory_order_relaxed);
-    atomic_store_explicit(&g_heaps.stream[slot].active, 0, memory_order_relaxed); /* no pipeline bound in it yet */
-}
 void vk_descriptor_heaps_destroy(void) {
     lasting_destroy();
     transition_destroy();

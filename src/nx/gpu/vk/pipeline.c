@@ -870,12 +870,18 @@ void vk_pipeline_init(void) {
     /* and read by device address from bases in the block (docs/dev/gpu-draw-path.md, step 3) */
     /* A Maxwell program finds its block at the push's byte SH_PUSH_BLOCK_AT, which its push block has free, where
        the push is plain: descriptor heaps take push words of their own */
-    const int cb_address_push = g_shader_sm86 || (!g_vk.has_descriptor_heap_support &&
-                                                  g_vk.props.limits.maxPushConstantsSize >= SH_PUSH_BYTES_TABLE);
+    /* With heaps, at SH_PUSH_BLOCK_AT_HEAPS (block_heaps): the heaps' push data holds the bytes of SH_PUSH_BLOCK_AT */
+    const int cb_address_push = g_shader_sm86 || g_vk.has_descriptor_heap_support ||
+                                g_vk.props.limits.maxPushConstantsSize >= SH_PUSH_BYTES_TABLE;
     g_spirv_translate.cb_address =
         cb_address_push && g_spirv_translate.cb_windows && g_vk.has_gbuf_address && (gates & SNX_VK_GATE_BLOCK);
     /* with the block, its bases are the banks' addresses, and a stage's table (cb_bda) would stage them again for
        each draw: the tables are for the draws that take no block */
+    g_spirv_translate.block_heaps =
+        g_spirv_translate.cb_address && !g_shader_sm86 && g_vk.has_descriptor_heap_support;
+    if (g_spirv_translate.block_heaps)
+        LOG("vulkan: a Maxwell program's block place is at push byte %u, as descriptor heaps take byte %u\n",
+            SH_PUSH_BLOCK_AT_HEAPS, SH_PUSH_BLOCK_AT);
     if (g_spirv_translate.cb_address && g_spirv_translate.cb_bda && !g_shader_sm86) {
         g_spirv_translate.cb_bda = 0;
         LOG("vulkan: constant buffers by device address: off again, the draw's block holds the banks' addresses\n");
@@ -1488,7 +1494,7 @@ static VkSh* sh_holder(u64 h, int stage, const u32 mask[SH_KEY_WORDS], u32 len, 
     return best;
 }
 static int sh_fold_top(const VkSh* s) {
-    /* with no share lock (vk_shader_fold_top): the head with acquire order, then fields set before the shader went in */
+    /* with no lock (vk_shader_fold_top): the head with acquire order, then fields set before the shader went in */
     for (const VkSh* q = atomic_load_explicit(&g_pipeline.shh[s->hash & 1023], memory_order_acquire); q; q = q->next)
         if (q->nfold > s->nfold && sh_same_program(q, s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a))
             return 0;
@@ -1525,7 +1531,7 @@ VkSh* vk_shader_get(const DsState* ds, u64 gva, u64 gva_a, int stage, u64 int_ma
                             unfed, rect, xfb, query_hint, advanced_blend, advanced_mask, img_int, img_sint, 0, 0, 0, 0);
 }
 /* a shader put in shh: render.c reads the count with no lock (vk_shader_fold_gen), and a new count makes the new
-   shader's place in its chain visible to it. Written under the share lock alone */
+   shader's place in its chain visible to it */
 static void fold_gen_bump(void) {
     atomic_store_explicit(&g_pipeline.fold_gen, atomic_load_explicit(&g_pipeline.fold_gen, memory_order_relaxed) + 1,
                           memory_order_release);
@@ -1735,35 +1741,135 @@ VkSh* vk_shader_mesh(const DsState* ds, u64 gva, int stage, const DsMeshKey* k, 
 }
 u32 vk_shader_fold_gen(void) { return atomic_load_explicit(&g_pipeline.fold_gen, memory_order_acquire); }
 int vk_shader_fold_top(const VkSh* s) { return sh_fold_top(s); }
+/* whether s is the translation the chooser gives ds. As vk_shader_get does on a hit: the first time a translation that
+   folds more stops holding (its words changed), the chosen one's draws are asked again whether to fold their words.
+   A kept draw's seal (render.c) chooses through here and not through vk_shader_get, so without this the draws of a
+   program never counted their new words, and no translation folded them */
 int vk_shader_chosen(const DsState* ds, const VkSh* s) {
     g_pipeline.sh_ds = ds;
     g_pipeline.sh_bind = sh_bind_stage(s->stage);
-    return sh_holder(s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a) == s;
+    VkSh* holder = sh_holder(s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a);
+    if (holder != s) return 0;
+    int again = 0;
+    for (VkSh* q = atomic_load_explicit(&g_pipeline.shh[s->hash & 1023], memory_order_relaxed); q; q = q->next)
+        if (q->nfold > s->nfold && !q->fold_broke &&
+            sh_same_program(q, s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a)) {
+            q->fold_broke = 1; /* it folds more than the holder, so its words do not hold */
+            again = 1;
+        }
+    if (again) sh_fold_ask(holder);
+    return 1;
 }
 /* whether the constant buffer words s's translation read (BRX jump tables) still hold in ds's bound buffers, as
    vk_shader_get checks them on each hit */
+/* whether a translation of s's program that folds more than s missed in ds only on words that can't be read now: memory
+   that a pending result or a queued release holds (sh_cb_bytes NULL, gmem_cpu_bytes), none of whose readable words
+   differ. When that result lands, the words are readable and the translation holds, with no event of the seals */
+int vk_shader_chosen_unsure(const DsState* ds, const VkSh* s) {
+    const int st = sh_bind_stage(s->stage);
+    for (const VkSh* q = atomic_load_explicit(&g_pipeline.shh[s->hash & 1023], memory_order_acquire); q; q = q->next) {
+        if (q->nfold <= s->nfold || !sh_same_program(q, s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a))
+            continue;
+        int differs = 0, unread = 0;
+        for (u32 k = 0; k < q->cbr.n && !differs; k++) {
+            const VkCbRead* r = &q->cbr.r[k];
+            if (r->ok == VK_CB_LOAD || r->idx >= 18) continue;
+            const DsCbBlock in = ds_cb_inline(ds, st, r->idx);
+            const u64 a = ds->bind.cb_addr[st][r->idx];
+            const u32 sz = ds->bind.cb_size[st][r->idx], limit = in.bytes ? in.size : sz ? sz : 65536;
+            if ((!a && !in.bytes) || limit < 4 || r->off > limit - 4) {
+                differs = r->ok != VK_CB_UNBOUND;
+                continue;
+            }
+            if (in.bytes) {
+                differs = ds_inline_word(in, r->off) != r->v;
+                continue;
+            }
+            const u8* p = gmem_cpu_bytes(a + r->off, 4);
+            if (!p) unread = 1;
+            else differs = snx_ld_le32(p) != r->v;
+        }
+        if (unread && !differs) return 1;
+    }
+    return 0;
+}
 int vk_shader_cb_hold(const DsState* ds, const VkSh* s) {
     g_pipeline.sh_ds = ds;
     g_pipeline.sh_bind = sh_bind_stage(s->stage);
     return vk_cb_folds_hold(&s->cbr, sh_cb_read, sh_cb_bytes);
 }
 
-/* draw_slots=3 (render.c's fold seals): a sum of what binds each bank whose words s's translation read (its guest
-   address and size, or its inline block and the block's generation). Another binding is another sum */
-u64 vk_shader_cb_bind_sum(const DsState* ds, const VkSh* s) {
-    const int st = sh_bind_stage(s->stage);
-    u64 h = VK_FIB_MULT;
+/* the banks (a bit for each) that q's translation read words of */
+static u32 sh_cb_banks(const VkSh* q) {
     u32 seen = 0;
-    for (u32 k = 0; k < s->cbr.n; k++) {
-        const u32 i = s->cbr.r[k].idx;
-        if (i >= 18 || (seen >> i & 1)) continue;
-        seen |= 1u << i;
+    for (u32 k = 0; k < q->cbr.n; k++)
+        if (q->cbr.r[k].idx < 18) seen |= 1u << q->cbr.r[k].idx;
+    return seen;
+}
+/* draw_slots=3 (render.c's fold seals): a sum of what binds each bank whose words s's translation read (its guest
+   address and size, or its inline block). With chosen, the banks that any translation of its program read, and the
+   inline blocks' generations: the chooser (sh_holder) reads them all. Another binding is another sum */
+u64 vk_shader_cb_bind_sum(const DsState* ds, const VkSh* s, int chosen) {
+    const int st = sh_bind_stage(s->stage);
+    u32 seen = 0;
+    if (!chosen) seen = sh_cb_banks(s);
+    else /* as sh_holder walks them */
+        for (const VkSh* q = atomic_load_explicit(&g_pipeline.shh[s->hash & 1023], memory_order_acquire); q; q = q->next)
+            if (sh_same_program(q, s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a)) seen |= sh_cb_banks(q);
+    u64 h = VK_FIB_MULT;
+    for (u32 m = seen; m; m &= m - 1) {
+        const u32 i = snx_ctz32(m);
         const DsCbBlock in = ds_cb_inline(ds, st, i);
-        const u64 w[3] = {i, in.bytes ? (u64)(uintptr_t)in.bytes : ds->bind.cb_addr[st][i],
-                          in.bytes ? ds_cb_inline_gen(ds, st, i) : ds->bind.cb_size[st][i]};
+        const u64 w[3] = {in.bytes ? (u64)i | 1ull << 32 : i,
+                          in.bytes ? ds->bind.cb_inline[st][i] : ds->bind.cb_addr[st][i],
+                          in.bytes ? (chosen ? ds_cb_inline_gen(ds, st, i) : 0) : ds->bind.cb_size[st][i]};
         for (u32 j = 0; j < 3; j++) h = (h ^ w[j]) * VK_FIB_MULT;
     }
     return h;
+}
+/* whether the words that s's translation read or folded from ds's inline blocks (bank 0 and bank 2) are still those it
+   read: sh_cb_read's answer, from the block's bytes. The fold seals check those banks so, as bank 0's generation moves
+   at each draw (it holds the base vertex) while the words a translation folds there stay */
+int vk_shader_cb_inline_hold(const DsState* ds, const VkSh* s) {
+    const int st = sh_bind_stage(s->stage);
+    for (u32 k = 0; k < s->cbr.n; k++) {
+        const VkCbRead* r = &s->cbr.r[k];
+        if (r->ok == VK_CB_LOAD || r->idx >= 18) continue;
+        const DsCbBlock in = ds_cb_inline(ds, st, r->idx);
+        if (!in.bytes) continue;
+        const int ok = in.size >= 4 && r->off <= in.size - 4;
+        const int same = ok && ds_inline_word(in, r->off) == r->v;
+        if (r->ok == VK_CB_FOLD ? !same : (!ok != (r->ok == VK_CB_UNBOUND) || (ok && !same))) return 0;
+    }
+    return 1;
+}
+/* the words of q's reads in ds's guest memory banks, into each bank's first and last offset (seen: the banks) */
+static void sh_cb_span_add(const DsState* ds, int st, const VkSh* q, u32* lo, u32* hi, u32* seen) {
+    for (u32 k = 0; k < q->cbr.n; k++) {
+        const VkCbRead* r = &q->cbr.r[k];
+        if (r->ok == VK_CB_LOAD || r->idx >= 18 || !ds->bind.cb_addr[st][r->idx] || ds_cb_inline(ds, st, r->idx).bytes)
+            continue;
+        const u32 i = r->idx;
+        if (!(*seen >> i & 1)) *seen |= 1u << i, lo[i] = hi[i] = r->off;
+        if (r->off < lo[i]) lo[i] = r->off;
+        if (r->off > hi[i]) hi[i] = r->off;
+    }
+}
+u32 vk_shader_cb_spans(const DsState* ds, const VkSh* s, int all, u64* gva, u32* len, u32 max) {
+    const int st = sh_bind_stage(s->stage);
+    u32 lo[18], hi[18], seen = 0, n = 0;
+    if (!all) sh_cb_span_add(ds, st, s, lo, hi, &seen);
+    else /* as sh_holder walks them */
+        for (const VkSh* q = atomic_load_explicit(&g_pipeline.shh[s->hash & 1023], memory_order_acquire); q; q = q->next)
+            if (sh_same_program(q, s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a))
+                sh_cb_span_add(ds, st, q, lo, hi, &seen);
+    for (u32 m = seen; m; m &= m - 1) {
+        const u32 i = snx_ctz32(m);
+        if (n == max) return max + 1;
+        gva[n] = ds->bind.cb_addr[st][i] + lo[i];
+        len[n++] = hi[i] - lo[i] + 4;
+    }
+    return n;
 }
 VkShaderModule vk_module_spv(const u32* spv, size_t nw) {
     VkShaderModuleCreateInfo mi = {
@@ -3068,7 +3174,6 @@ static const PipeKey* pipe_drawn_key(const PipeKey* k, PipeKey* dyn) {
    one is still being made is a stand-in too, so that a draw that keeps the handle binds the optimized one once it is
    there */
 VkPipeline vk_pipeline_get_deferred(const PipeKey* k) {
-    vk_shared_note(12);
     PipeKey dyn;
     k = pipe_drawn_key(k, &dyn);
     if (!vk_rec_threaded()) return vk_pipeline_get(k);
@@ -3722,9 +3827,10 @@ static int pf_key_holds(const PipeKey* k) {
         if (i == 0) in = sh->si.in_mask, fetch = sh->si.vertex_fetch, declares = sh->si.spec & SH_SPEC_FETCH_DECLARED;
     }
     for (u32 i = 0; i < k->vi.nattr; i++) attrs |= 1u << k->vi.attr[i].loc;
-    /* a draw names the formats of a program that declares their constants, and of no other (render.c's draw_key) */
+    /* a draw names the formats of a program that declares their constants, and of no other (render.c's draw_key),
+       and none with fetch_unnamed */
     u32 named[32];
-    if (!vk_pipe_vs_fetch_values(k->vs_fetch, named) != !declares) return 0;
+    if (!vk_pipe_vs_fetch_values(k->vs_fetch, named) != !(declares && !g_vk.fetch_unnamed)) return 0;
     /* with dynamic vertex input a key holds no layout, which the draws give, and a program that fetches its own
        attributes has none */
     return arrays == k->arrays && fetch == k->fetch &&
@@ -3835,7 +3941,7 @@ static void pf_key(char* out, size_t n, size_t* guest) {
                   (u32)g_spirv_translate.split_sets,
                   (u32)g_spirv_translate.cb_windows | (u32)g_spirv_translate.cb_sizes << 1 |
                       (u32)g_spirv_translate.cb_address << 2 | (u32)g_spirv_translate.draw_index << 3 |
-                      (u32)g_spirv_translate.cb_bda << 4,
+                      (u32)g_spirv_translate.cb_bda << 4 | (u32)g_spirv_translate.block_heaps << 5,
                   (u32)g_spirv_translate.tex_table | (u32)g_spirv_translate.pool_map << 1,
                   (u32)g_spirv_translate.gbuf_address,
                   (u32)g_spirv_translate.vertex_fetch,

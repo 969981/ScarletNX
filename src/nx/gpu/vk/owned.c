@@ -654,6 +654,10 @@ void vk_own_res_unref(VkOwnRes* r) { res_release(r); }
    submission in between lets the next result take its buffer and write it before the read. Each thread its own: a
    texture load can let go of vk_lock part-way (vk_submit_upload_wait), and another thread's end of a hold would let
    go of this one's results */
+typedef struct {
+    VkOwnRes** r;
+    u32 n, cap;
+} VkOwnHeld;
 static _Thread_local VkOwnHeld t_held;
 /* room in h for more results: 0 when there is none */
 static int held_room(VkOwnHeld* h, u32 more) {
@@ -677,25 +681,6 @@ static int res_hold(VkOwnRes* r) {
 int vk_own_held_any(void) { return t_held.n != 0; }
 void vk_own_release_held(void) {
     while (t_held.n) res_release(t_held.r[--t_held.n]);
-}
-/* A split run's worker (render.c, draw_batches=2) holds no vk_lock: the renderer thread holds it for the whole split,
-   so no end of a hold released the worker's results. Each read in place or indirect copy of a worker's draw kept its
-   result for good: 6528 results of render targets, 11.4 GB, in one game's race, and the device ran out of memory. The
-   worker hands its held results to the split at the end of its half, and the renderer thread takes them at the join,
-   after the worker's commands are in the ring. Its hold of vk_lock ends after that and releases them */
-void vk_own_held_hand(VkOwnHeld* to) {
-    if (!t_held.n) return;
-    if (!held_room(to, t_held.n)) fatal("vulkan: no memory for a split run's held results\n");
-    memcpy(to->r + to->n, t_held.r, t_held.n * sizeof *t_held.r);
-    to->n += t_held.n;
-    t_held.n = 0;
-}
-void vk_own_held_take(VkOwnHeld* from) {
-    if (!from->n) return;
-    if (!held_room(&t_held, from->n)) fatal("vulkan: no memory for a split run's held results\n");
-    memcpy(t_held.r + t_held.n, from->r, from->n * sizeof *from->r);
-    t_held.n += from->n;
-    from->n = 0;
 }
 
 /* every write the GPU did so far to the results' buffers visible to copies (before), the copies' writes to the host
@@ -1262,6 +1247,7 @@ int vk_own_watch(u64 cpu, u64 size) {
        trapped one */
     const int region = vk_uma_region_held(cpu, size);
     if (!region && vk_uma_held(cpu, size)) return -1;
+    vk_cbv_land(cpu, size, VK_CBV_LAND_OWN); /* no trap over the constant buffer writes kept (cbver.c) */
     if (region) {
         const u64 page = plat_vm_page();
         vk_ww_watching(cpu & ~(page - 1), (cpu + size + page - 1) & ~(page - 1));
@@ -1288,6 +1274,7 @@ static int publish_in_place(u64 cpu, u64 size, VkBuffer src, u64 off) {
 }
 
 static void own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off, int in_place) {
+    vk_cbv_land(cpu, size, VK_CBV_LAND_OWN); /* the constant buffer writes kept there are older (cbver.c) */
     OwnRange o;
     u8* d;
     if (!size) return;

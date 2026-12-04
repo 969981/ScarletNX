@@ -48,7 +48,7 @@ static unsigned errors;
 void vk_uma_settle(u64 ended) { (void)ended; }
 void vk_table_forget_view(VkImageView view) { (void)view; } /* no texture table here (table.c) */
 VkDeviceSize vk_table_descriptor_bytes(void) { return 0; } /* and no buffer of its own */
-void vk_pool_map_view_gone(VkImageView view) { (void)view; } /* no pool map here (pool_map.c) */
+void vk_pool_gpu_view_gone(VkImageView view) { (void)view; } /* no pool map here */
 int vk_own_make_room(void) { return 0; } /* no kept results here: the device ring finds no room in their pool */
 void vk_draw_run_end(void) {}       /* no draws here (render.c): no merged run to end */
 void vk_mirror_submit_sync(void) {} /* no mirror here (mirror.c): no held pages to copy before a submit */
@@ -200,6 +200,7 @@ void vk_stamp_cb_end(VkCommandBuffer cb, u64 value) {
     (void)value;
 }
 void vk_stamp_fold(u64 done) { (void)done; }
+void vk_cbv_land_all(int why) { (void)why; } /* no inline constant buffer write is pending here (cbver.c) */
 /* and record.c's dispatches and transfers, which it would time, and the block linear moves' callers */
 void vk_gpuprof_tag(u64 key) { (void)key; }
 void vk_gpuprof_tag_at(u64 key, const void* site) { (void)key, (void)site; }
@@ -2641,12 +2642,6 @@ int main(int argc, char** argv) {
        runtime. Process exit releases these rather than testing a new teardown. */
     return 0;
 }
-/* the split's share lock (draw_batches=2): this test runs no split */
-_Atomic int g_vk_share_on;
-void vk_shared_note(u32 which) { (void)which; }
-void vk_share_lock(void) {}
-void vk_share_unlock(void) {}
-/* the draw slot of this thread (render.c): this test sets up no draws on a worker */
+/* the draw slot of this thread (render.c) */
 _Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
 int g_shader_sm86;            /* shader.c isn't here: no SM86 programs, so the texture table needs no table features */
-void vk_split_go_serial(void) {}

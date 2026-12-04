@@ -71,9 +71,6 @@ static struct {
     /* the renderer thread's side */
     _Alignas(64) _Atomic u64 tail; /* bytes taken out */
     _Atomic u64 done;              /* the fence of the last record that ran */
-    /* while a worker reads records that the taker already ran (draw_batches=2, gq_keep): the first byte that the front
-       end must not put over, else GQ_KEEP_NONE */
-    _Atomic u64 keep;
     _Atomic u32 progress;          /* moves with each record done: the front end sleeps on it */
     _Atomic int putter_sleeps;
     /* the change between the two (gq_mode): the front end clears split and then counts the change in off, and the
@@ -84,10 +81,10 @@ static struct {
        records at a time, so they run in their order */
     _Atomic int split;
     _Atomic u32 off, parked;
-    u64 next_at;          /* the taker's: where the record after the one it runs starts (gq_peek_call) */
+    u64 next_at;          /* the taker's: where the record after the one it runs starts (gq_next_is_call) */
     _Atomic u64 presents; /* the renderer's presents (gq_present), for gq_auto */
     _Atomic u64 run_ns;   /* the renderer thread's time in records, for gq_auto */
-} g_gq = {.keep = UINT64_MAX};
+} g_gq;
 /* the front end's last guest writes, in their order, for its reads of guest memory (gq_read): a read waits only for
    the newest write over its bytes, or takes the bytes from that write's record. written[] is the fallback once the
    list lost a write that the renderer's side hasn't run */
@@ -327,14 +324,69 @@ void gq_stats_log(u64 presents) {
     }
     if (at) LOG("gpu: split: drains a present by where they were asked:%s\n", line);
 }
+/* the inline-write records after r at tail, published by head, that join its run (gmem_write_cb_run), up to GQ_JOIN:
+   each on pages that touch the run's pages, the run within GQ_JOIN_PAGES. Each page of the run then has a write of its
+   own, so the run's one stamp stamps the pages that a stamp for each write does. Runs them as one, and gives the run's
+   bytes and its last fence; 0 for r alone. In one game the writes came in runs of 2.2 on one page, 3.6 on any */
+#define GQ_JOIN       64u
+#define GQ_JOIN_PAGES 16u
+static u64 gq_join_cb(const GqRecord* r, u64 tail, u64 head, u64* fence) {
+    if (r->kind != GQ_WRITE_CB || !r->size || r->gva + r->size < r->gva) return 0;
+    u64 gva[GQ_JOIN], size[GQ_JOIN];
+    const u8* src[GQ_JOIN];
+    u32 n = 0;
+    u64 at = tail, lo = r->gva, hi = r->gva + r->size, covered = 1;
+    for (const GqRecord* x = r;;) {
+        gva[n] = x->gva;
+        size[n] = x->size;
+        src[n++] = (const u8*)(x + 1);
+        at += x->bytes;
+        if (n == GQ_JOIN || at == head) break;
+        const GqRecord* y = (const GqRecord*)(g_gq.ring + at % GQ_RING);
+        if (y->kind != GQ_WRITE_CB || !y->size || y->gva + y->size < y->gva) break;
+        const u64 ylo = y->gva, yhi = y->gva + y->size;
+        /* its pages touch the run's: none between them without a write */
+        if (ylo >> 12 > ((hi - 1) >> 12) + 1 || ((yhi - 1) >> 12) + 1 < lo >> 12) break;
+        const u64 nlo = ylo < lo ? ylo : lo, nhi = yhi > hi ? yhi : hi;
+        if (((nhi - 1) >> 12) - (nlo >> 12) >= GQ_JOIN_PAGES) break;
+        if (ylo > hi || yhi < lo) covered = 0; /* a gap: [lo, hi) is not written whole */
+        lo = nlo;
+        hi = nhi;
+        x = y;
+        *fence = x->fence;
+    }
+    if (n == 1) return 0;
+    t_gq_run = 1;
+    gmem_write_cb_run(n, gva, src, size, lo, hi, (int)covered);
+    t_gq_run = 0;
+    g_gq_seq_all += n - 1;
+    g_gq_seq_cb += n - 1;
+    return at - tail;
+}
 /* the next record run, and the taker's position and the fence published: its bytes, 0 when there was none */
 static u32 gq_take_one(void) {
     u64 tail = atomic_load_explicit(&g_gq.tail, memory_order_relaxed);
-    if (tail == atomic_load_explicit(&g_gq.head, memory_order_acquire)) return 0;
+    const u64 head = atomic_load_explicit(&g_gq.head, memory_order_acquire);
+    if (tail == head) return 0;
     const GqRecord* r = (const GqRecord*)(g_gq.ring + tail % GQ_RING);
     u64 fence = r->fence;
     u32 bytes = r->bytes;
-    g_gq.next_at = tail + bytes; /* where the record after this one starts (gq_peek_call) */
+    if (r->kind == GQ_WRITE_CB) {
+        const u64 t0 = g_settings.draw_timing ? __builtin_readcyclecounter() : 0;
+        const u64 joined = gq_join_cb(r, tail, head, &fence);
+        if (joined) {
+            if (g_settings.draw_timing) gq_timed_add(r, __builtin_readcyclecounter() - t0);
+            g_gq.next_at = tail + joined;
+            g_gq_seq_all++;
+            g_gq_seq_cb++;
+            atomic_store_explicit(&g_gq.tail, tail + joined, memory_order_release);
+            atomic_store_explicit(&g_gq.done, fence, memory_order_release);
+            atomic_fetch_add_explicit(&g_gq.progress, 1, memory_order_seq_cst);
+            if (atomic_load_explicit(&g_gq.putter_sleeps, memory_order_seq_cst)) plat_wake_word(&g_gq.progress);
+            return (u32)joined;
+        }
+    }
+    g_gq.next_at = tail + bytes; /* where the record after this one starts (gq_next_is_call) */
     g_gq_seq_all++;
     if (r->kind == GQ_WRITE_CB) g_gq_seq_cb++;
     if (g_settings.draw_timing) {
@@ -417,19 +469,8 @@ static int gq_done_by(u64 fence) { return atomic_load_explicit(&g_gq.done, memor
 /* head: only the front end stores it, so its own loads of it are relaxed */
 static u64 gq_head(void) { return atomic_load_explicit(&g_gq.head, memory_order_relaxed); }
 static int gq_room(u64 bytes) {
-    /* tail first: the taker stores keep before the tail that passes it, so a tail seen here comes with its keep */
-    u64 tail = atomic_load_explicit(&g_gq.tail, memory_order_acquire);
-    const u64 keep = atomic_load_explicit(&g_gq.keep, memory_order_acquire);
-    if (keep < tail) tail = keep;
+    const u64 tail = atomic_load_explicit(&g_gq.tail, memory_order_acquire);
     return GQ_RING - (gq_head() - tail) >= bytes;
-}
-/* The taker's: keep the records from the one after the record it runs, until gq_keep_end. A worker reads them after
-   the taker ran them (draw_batches=2) */
-void gq_keep(void) { atomic_store_explicit(&g_gq.keep, g_gq.next_at, memory_order_seq_cst); }
-void gq_keep_end(void) {
-    atomic_store_explicit(&g_gq.keep, UINT64_MAX, memory_order_seq_cst);
-    atomic_fetch_add_explicit(&g_gq.progress, 1, memory_order_seq_cst);
-    if (atomic_load_explicit(&g_gq.putter_sleeps, memory_order_seq_cst)) plat_wake_word(&g_gq.progress);
 }
 static void gq_site_count(const char* file, int line, int busy) {
     for (u32 i = 0; i < GQ_SITES; i++) {
@@ -488,10 +529,6 @@ static void gq_mode(int on) {
     plat_wake_word(&g_gq.work);
 }
 void gq_present(void) { atomic_fetch_add_explicit(&g_gq.presents, 1, memory_order_relaxed); }
-/* for draw_prep=2 (vk/prep.c): the presents, the renderer thread's time in records, and whether it takes them now */
-u64 gq_presents(void) { return atomic_load_explicit(&g_gq.presents, memory_order_relaxed); }
-u64 gq_run_ns(void) { return atomic_load_explicit(&g_gq.run_ns, memory_order_relaxed); }
-int gq_split_now(void) { return g_gq.started && atomic_load_explicit(&g_gq.split, memory_order_relaxed); }
 /* gpu_split=2: which of the two runs the game's work a present faster, measured as it runs. A mode's cost is the GPU
    thread's busy time a present (gpu_thread_busy_ns: outside its waits for the game's work, and with its waits for the
    renderer thread in it), or with the split the renderer thread's time in records where that is longer: the frame
@@ -780,34 +817,6 @@ static int gq_read(u64 gva, void* dst, u64 size) {
     return 0;
 }
 void gq_read_wait(u64 gva, u64 size) { gq_read(gva, NULL, size); }
-/* The payload of the record after the one the taker runs, while it runs that one, when the next is a call of fn
-   that the front end has put in whole: NULL else. Another thread may ask while the taker waits for it, in the run:
-   the bytes stay until the taker passes them */
-/* what gq_peek_call found after the record run, for the stats line: none put in yet, a record of each kind, and
-   the calls of another function by the function (the first GQ_PEEK_FNS seen) */
-#define GQ_PEEK_FNS 8
-static struct {
-    u64 none, kind[GQ_SKIP + 1], fn_n[GQ_PEEK_FNS];
-    GqFn fn[GQ_PEEK_FNS];
-} g_gq_peek;
-void gq_peek_log(GqFn base) {
-    char line[512];
-    int at = snprintf(line, sizeof line, "none put in %llu, writes %llu, cb writes %llu, releases %llu, i2m %llu, calls %llu;",
-                      (unsigned long long)g_gq_peek.none, (unsigned long long)g_gq_peek.kind[GQ_WRITE],
-                      (unsigned long long)g_gq_peek.kind[GQ_WRITE_CB], (unsigned long long)g_gq_peek.kind[GQ_RELEASE],
-                      (unsigned long long)g_gq_peek.kind[GQ_I2M_BLOCK], (unsigned long long)g_gq_peek.kind[GQ_CALL]);
-    for (u32 i = 0; i < GQ_PEEK_FNS && g_gq_peek.fn[i] && at < (int)sizeof line - 48; i++) {
-        uintptr_t f = 0, b = 0;
-        memcpy(&f, &g_gq_peek.fn[i], sizeof f < sizeof g_gq_peek.fn[i] ? sizeof f : sizeof g_gq_peek.fn[i]);
-        memcpy(&b, &base, sizeof b < sizeof base ? sizeof b : sizeof base);
-        at += snprintf(line + at, sizeof line - (size_t)at, " fn%+lld %llu", (long long)((intptr_t)f - (intptr_t)b),
-                       (unsigned long long)g_gq_peek.fn_n[i]);
-        g_gq_peek.fn_n[i] = 0;
-    }
-    LOG("gpu: split: the records after a draw: %s\n", line);
-    g_gq_peek.none = 0;
-    memset(g_gq_peek.kind, 0, sizeof g_gq_peek.kind);
-}
 void gq_on_run_end(void (*fn)(void)) { atomic_store_explicit(&g_gq_run_end, fn, memory_order_release); }
 int gq_next_is_call(GqFn fn) {
     /* the renderer thread's alone, which goes on to the next record: the front end runs a record and goes back to work
@@ -823,52 +832,8 @@ int gq_next_is_call(GqFn fn) {
     memcpy(&f, &r->gva, sizeof f);
     return r->kind == GQ_CALL && f == fn;
 }
-const void* gq_peek_call(GqFn fn, u64* bytes) {
-    u64 at = g_gq.next_at, head = atomic_load_explicit(&g_gq.head, memory_order_acquire);
-    if (at == head) g_gq_peek.none++;
-    for (int hop = 0; hop < 2 && at != head; hop++) {
-        const GqRecord* r = (const GqRecord*)(const void*)(g_gq.ring + at % GQ_RING);
-        if (r->kind == GQ_SKIP) { /* the filler at the ring's end */
-            at += r->bytes;
-            continue;
-        }
-        GqFn f;
-        memcpy(&f, &r->gva, sizeof f);
-        if (r->kind <= GQ_SKIP) g_gq_peek.kind[r->kind]++;
-        if (r->kind == GQ_CALL && f != fn)
-            for (u32 i = 0; i < GQ_PEEK_FNS; i++)
-                if (!g_gq_peek.fn[i] || g_gq_peek.fn[i] == f) {
-                    g_gq_peek.fn[i] = f;
-                    g_gq_peek.fn_n[i]++;
-                    break;
-                }
-        if (r->kind != GQ_CALL || f != fn) return NULL;
-        *bytes = r->size;
-        return r + 1;
-    }
-    return NULL;
-}
 /* The payloads of the calls of fn that follow the record the taker runs, while it runs that one, up to max: their
    count. The bytes stay until the taker passes them */
-u32 gq_peek_records(const GqFn* fns, u32 nfns, GqFn* fn, const void** args, u64* sizes, u32 max) {
-    u64 at = g_gq.next_at, head = atomic_load_explicit(&g_gq.head, memory_order_acquire);
-    u32 n = 0;
-    while (n < max && at != head) {
-        const GqRecord* r = (const GqRecord*)(const void*)(g_gq.ring + at % GQ_RING);
-        if (r->kind != GQ_SKIP) {
-            GqFn f;
-            memcpy(&f, &r->gva, sizeof f);
-            u32 k = 0;
-            while (r->kind == GQ_CALL && k < nfns && fns[k] != f) k++;
-            if (r->kind != GQ_CALL || k == nfns) break;
-            fn[n] = f;
-            args[n] = r + 1;
-            sizes[n++] = r->size;
-        }
-        at += r->bytes;
-    }
-    return n;
-}
 u32 gq_peek_calls(GqFn fn, const void** args, u64* sizes, u32 max) {
     u64 at = g_gq.next_at, head = atomic_load_explicit(&g_gq.head, memory_order_acquire);
     u32 n = 0;

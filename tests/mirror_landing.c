@@ -71,6 +71,7 @@ void vk_rt_before_write_cpu(u64 cpu, u64 size) {
     g_rec.before_writes++;
 }
 void gpu_mem_written_cpu(u64 cpu, u64 size) { (void)cpu, (void)size, g_rec.written_cpu++; }
+int vk_cbv_landed_page(u64 page) { return (void)page, 0; } /* no inline constant buffer write lands here (cbver.c) */
 
 /* ------------------------------------------------ the rest: nothing these cases reach does more */
 void fatal(const char* fmt, ...) {
@@ -119,6 +120,16 @@ int own_hash(u64 addr, u64 size, u64* h) { return (void)addr, (void)size, (void)
 u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) { return (void)addr, (void)size, (void)out, (void)max, 0; }
 u32 own_stage(u64 addr, u64 size, u8* dst, OwnRange* out, u32 max) { return (void)addr, (void)size, (void)dst, (void)out, (void)max, 0; }
 int own_traps(void) { return 1; }
+/* cbver.c and renderer.c: no inline constant buffer writes are kept here, so the versions' table stays empty */
+_Atomic int g_cbv_any;
+static PendPages g_cbv_none;
+const PendPages* vk_cbv_pend_table(void) { return &g_cbv_none; }
+int vk_cbv_mirror_ready(u64 cpu, u64 len) { return (void)cpu, (void)len, 1; }
+void vk_cbv_mirror_served(void) {}
+void vk_cbv_ring_flush(VkCommandBuffer up) { (void)up; }
+int vk_cbv_twin(void) { return 0; }
+u64 vk_hash(const void* p, u64 size) { return (void)p, (void)size, 0; }
+int vk_lock_held(void) { return 1; }
 void rec_CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, u32 first, u32 n,
                                const VkDescriptorSet* sets, u32 ndyn, const u32* dyn) { (void)cb, (void)bp, (void)layout, (void)first, (void)n, (void)sets, (void)ndyn, (void)dyn; }
 void rec_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline pipe) { (void)cb, (void)bp, (void)pipe; }
@@ -173,7 +184,6 @@ VkPipelineCache vk_pipeline_cache(void) { return VK_NULL_HANDLE; }
 void vk_queue_lock(VkQueue q) { (void)q; }
 void vk_queue_unlock(VkQueue q) { (void)q; }
 int vk_rec_unsafe(void) { return 0; }
-int vk_rec_listing(void) { return 0; } /* no thread records into a list here */
 void vk_render_end_at(const char* file, int line) { (void)file, (void)line; }
 void vk_result_begin(void) {}
 void vk_result_end(void) {}
@@ -190,7 +200,6 @@ u8* vk_stage(u64 size, u64 align, VkBuffer* buf, u64* off) { return (void)size, 
 u64 vk_buffer_address(VkBuffer b) { return (void)b, 0; }
 void rec_CmdCopyMemoryIndirectKHR(VkCommandBuffer cb, const VkCopyMemoryIndirectInfoKHR* info) { (void)cb, (void)info; }
 /* the GPU resolve, its write log and the bank memo's clocks: nothing resolves or logs here, and no clock moves */
-_Atomic int g_vk_share_on;
 u64 gmmu_changes(void) { return 0; }
 u64 own_adds(void) { return 0; }
 u64 vk_uma_writes(void) { return 0; }
@@ -209,6 +218,8 @@ void vk_written_runs(const u8* host, u64 len, u32 since, void (*fn)(void*, u64, 
 int vk_written_since(const u8* host, u64 len, u32 since) { return (void)host, (void)len, (void)since, 0; }
 u32 vk_ww_epoch(void) { return 1; }
 u32 vk_ww_now(void) { return 1; }
+/* never quiet: each sync scans every granule, as the cases below expect */
+int vk_ww_quiet(u32 epoch, u32 clock) { return (void)epoch, (void)clock, 0; }
 
 /* ------------------------------------------------ the cases */
 /* every page's pending count added up (PendPages.total): a page that two listed ranges hold counts twice */
